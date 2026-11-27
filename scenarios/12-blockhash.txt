@@ -1,0 +1,3 @@
+# story: the user leaves the Phantom approval open for two minutes
+# expect: runtime.BlockhashNotFound retry
+WalletSendTransactionError: failed to send transaction: Transaction simulation failed: Blockhash not found

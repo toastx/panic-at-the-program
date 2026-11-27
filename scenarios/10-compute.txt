@@ -1,0 +1,6 @@
+# story: a 5-hop swap under the default 200k compute limit
+# expect: cu.exceeded raise_compute_and_retry
+Program Escrow1111111111111111111111111111111111111 invoke [1]
+Program log: Instruction: RouteSwap
+Program Escrow1111111111111111111111111111111111111 consumed 200000 of 200000 compute units
+Program Escrow1111111111111111111111111111111111111 failed: exceeded CUs meter at BPF instruction

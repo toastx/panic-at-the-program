@@ -1,0 +1,4 @@
+# story: a payout script sends USDC straight to the recipient's wallet address
+# expect: runtime.InvalidAccountData fix_transaction
+Error: failed to send transaction: Transaction simulation failed: Error processing Instruction 1: invalid account data for instruction
+    at Connection.sendEncodedTransaction (node_modules/@solana/web3.js/lib/index.cjs.js:8026:13)

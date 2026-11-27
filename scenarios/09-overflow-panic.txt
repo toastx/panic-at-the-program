@@ -1,0 +1,8 @@
+# story: fee math on u64 without checked arithmetic
+# expect: program.panic fix_transaction
+Program Escrow1111111111111111111111111111111111111 invoke [1]
+Program log: Instruction: Swap
+Program log: panicked at programs/amm/src/math.rs:88:17:
+Program log: attempt to multiply with overflow
+Program Escrow1111111111111111111111111111111111111 consumed 15302 of 200000 compute units
+Program Escrow1111111111111111111111111111111111111 failed: SBF program panicked

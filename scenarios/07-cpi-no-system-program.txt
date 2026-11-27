@@ -1,0 +1,7 @@
+# story: a native program creates a PDA with invoke_signed but never receives the System Program
+# expect: runtime.MissingAccount fix_transaction
+Program Escrow1111111111111111111111111111111111111 invoke [1]
+Program log: creating game account
+Unknown program 11111111111111111111111111111111
+Program Escrow1111111111111111111111111111111111111 consumed 4105 of 200000 compute units
+Program Escrow1111111111111111111111111111111111111 failed: An account required by the instruction is missing

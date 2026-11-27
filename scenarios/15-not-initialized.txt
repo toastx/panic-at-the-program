@@ -1,0 +1,3 @@
+# story: the frontend calls "vote" before the proposal account was ever created
+# expect: anchor.3012 fix_transaction
+Error: AnchorError caused by account: proposal. Error Code: AccountNotInitialized. Error Number: 3012. Error Message: The program expected this account to be already initialized.

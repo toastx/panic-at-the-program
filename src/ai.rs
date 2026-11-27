@@ -429,6 +429,15 @@ pub fn load(cluster: &str, signature: &str) -> Result<Tx, Box<dyn std::error::Er
     Ok(analyze(signature, cluster, &solana::fetch(cluster, signature)?))
 }
 
+/// Diagnoses an error pasted as text: program logs, or only the client's
+/// message. The last failure in it, when there are several.
+pub fn read(cluster: &str, text: &str) -> Result<Tx, Box<dyn std::error::Error>> {
+    let case = crate::suite::cases(text)
+        .pop()
+        .ok_or("no Solana error in the input: paste the logs or the error message")?;
+    Ok(analyze("pasted", cluster, &crate::suite::transaction_json(&case)))
+}
+
 /// Diagnoses a `getTransaction`-shaped value.
 pub fn analyze(signature: &str, cluster: &str, value: &Value) -> Tx {
     let mut tx = solana::parse(signature, cluster, value);

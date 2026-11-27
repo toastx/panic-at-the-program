@@ -1,0 +1,3 @@
+# story: #[instruction(name: String)] skips the first argument of the handler
+# expect: anchor.102 fix_transaction
+Error: AnchorError occurred. Error Code: InstructionDidNotDeserialize. Error Number: 102. Error Message: The program could not deserialize the given instruction.

@@ -1,0 +1,15 @@
+# story: a staking test derives the stake PDA with the pool id as a big-endian BN
+# expect: anchor.2006 fix_transaction
+  1) staking
+       deposits into the pool:
+     Error: AnchorError caused by account: stake. Error Code: ConstraintSeeds. Error Number: 2006. Error Message: A seeds constraint was violated.
+Program logs:
+Program Escrow1111111111111111111111111111111111111 invoke [1]
+Program log: Instruction: Deposit
+Program log: AnchorError caused by account: stake. Error Code: ConstraintSeeds. Error Number: 2006. Error Message: A seeds constraint was violated.
+Program log: Left:
+Program log: 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin
+Program log: Right:
+Program log: 4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T
+Program Escrow1111111111111111111111111111111111111 consumed 9812 of 200000 compute units
+Program Escrow1111111111111111111111111111111111111 failed: custom program error: 0x7d6

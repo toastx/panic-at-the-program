@@ -1,0 +1,5 @@
+# story: a freshly generated keypair pays for a new account with no airdrop
+# expect: system.1 fund_account
+Program 11111111111111111111111111111111 invoke [1]
+Transfer: insufficient lamports 0, need 2039280
+Program 11111111111111111111111111111111 failed: custom program error: 0x1
