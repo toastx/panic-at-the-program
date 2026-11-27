@@ -76,6 +76,15 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "explain_error",
+            "description": "The long-form explanation of a Solana error, like `rustc --explain`: what it means, its common causes ranked by how often each was the fix on Solana Stack Exchange, and code showing each fix. Call it with the `explain` field from diagnose_transaction, or any error id, name, Anchor code (2006, 0x7d6) or runtime message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"error": {"type": "string", "description": "e.g. anchor.2006, ConstraintSeeds, 0x7d6, runtime.IncorrectProgramId, or `incorrect program id for instruction`"}},
+                "required": ["error"],
+            },
+        },
+        {
             "name": "inspect_account",
             "description": "Reads a Solana account: lamports, owner, and its data decoded as an SPL mint or token account, or by the owning program's IDL.",
             "inputSchema": {
@@ -100,6 +109,11 @@ fn call(name: &str, arguments: &Value) -> Value {
         "simulate_transaction" => argument("transaction")
             .map_err(Into::into)
             .and_then(|transaction| ai::simulate(cluster, transaction)),
+        "explain_error" => argument("error").map_err(Into::into).and_then(|error| {
+            crate::app::errors::explain::lookup(error)
+                .map(|(_, page)| json!({"page": page}))
+                .ok_or_else(|| format!("no page for `{error}` — known: {}", explained()).into())
+        }),
         "inspect_account" => argument("address")
             .map_err(Into::into)
             .and_then(|address| inspect(cluster, address)),
@@ -110,6 +124,13 @@ fn call(name: &str, arguments: &Value) -> Value {
         Err(err) => (json!({"status": "error", "error": err.to_string()}).to_string(), true),
     };
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+fn explained() -> String {
+    crate::app::errors::explain::index()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn inspect(cluster: &str, address: &str) -> Result<Value, Box<dyn std::error::Error>> {

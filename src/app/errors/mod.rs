@@ -6,6 +6,7 @@
 pub mod anchor;
 mod class;
 mod environment;
+pub mod explain;
 pub mod solana;
 mod table;
 

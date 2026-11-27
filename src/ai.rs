@@ -373,6 +373,14 @@ fn frame(node: &Node) -> String {
 
 /// The diagnosis as the Overview screen states it: the error, what it means,
 /// where it was thrown, and every note we have with its tier.
+/// The `panic explain` page for a failure: its own error first, then its notes.
+pub fn explain_id(failure: &Failure) -> Option<String> {
+    std::iter::once(&failure.id)
+        .chain(failure.notes.iter().map(|note| &note.id))
+        .map(ToString::to_string)
+        .find(|id| crate::app::errors::explain::page(id).is_some())
+}
+
 fn diagnosis(tx: &Tx, failure: &Failure) -> Vec<String> {
     let mut out = vec![String::new(), format!("## {}", failure.label())];
     if !failure.meaning.is_empty() {
@@ -400,6 +408,10 @@ fn diagnosis(tx: &Tx, failure: &Failure) -> Vec<String> {
         };
         format!("- {tier}: {}{}{guess}", note.text, values(note))
     }));
+    if let Some(id) = explain_id(failure) {
+        out.push(String::new());
+        out.push(format!("For more about this error, run `panic explain {id}`."));
+    }
     out
 }
 
@@ -507,9 +519,10 @@ pub fn json(tx: &Tx) -> Value {
                 .iter()
                 .find(|note| note.id == DiagnosticId::Log(LogId::ClassInferred))
         })
-        .or(fix)
+        .or(fix.filter(|note| note.id != DiagnosticId::Log(LogId::NameUnnamed)))
         .map(|note| note.confidence);
     let fix = fix.map(|note| format!("{}{}", note.text, values(note)));
+    let explain = explain_id(failure);
 
     let node = failure.node.map(|index| &tx.nodes[index]);
     let names = failure.node.map(|index| names(tx, index)).unwrap_or_default();
@@ -582,6 +595,7 @@ pub fn json(tx: &Tx) -> Value {
         "program": node.map(|node| &node.program),
         "caller": caller,
         "fix": fix,
+        "explain": explain.map(|id| format!("panic explain {id}")),
         "accounts": accounts,
         "notes": notes,
         "compute": compute,

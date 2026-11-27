@@ -6,10 +6,16 @@
 4	OwnerMismatch	the signer is not the owner or delegate of the token account	Unauthorized	the authority passed is not the token account's owner or delegate — sign with the wallet that owns it
 5	FixedSupply	the mint has a fixed supply and cannot mint more		the mint has no mint authority left — no more tokens can be minted
 6	AlreadyInUse	the account is already initialized	Already	
+7	InvalidNumberOfProvidedSigners	the number of signers passed does not match the multisig	NotSigner	pass exactly the multisig signers the account requires
+8	InvalidNumberOfRequiredSigners	the multisig requires a different number of signers		the multisig threshold is out of range for its signers
 9	UninitializedState	the account has not been initialized	Uninitialized	
 10	NativeNotSupported	this instruction does not accept native SOL accounts		this instruction does not work on wrapped SOL accounts
 11	NonNativeHasBalance	the account still holds tokens and cannot be closed		the token account still holds tokens — transfer or burn them before closing it
+12	InvalidInstruction	the instruction is not one this token program supports	Instruction	the token program does not recognise this instruction — a Token-2022-only instruction (metadata, extensions) sent to the Token program, or a client library newer than the deployed program: use the Token-2022 program id, or update solana-test-validator
 13	InvalidState	the account is in an invalid state for this instruction		the account is not in a state this instruction accepts — check it is initialized and not frozen
 14	Overflow	the operation overflowed	Overflow	
-17	AccountFrozen	the token account is frozen	Paused	
+15	AuthorityTypeNotSupported	this account does not have that authority type		mints have mint and freeze authorities, token accounts have owner and close authorities — pick one the account has
+16	MintCannotFreeze	the mint has no freeze authority		this mint was created without a freeze authority, so its accounts cannot be frozen or thawed
+17	AccountFrozen	the token account is frozen	Paused	the token account is frozen — the mint's freeze authority must thaw it first
 18	MintDecimalsMismatch	the decimals passed do not match the mint	Decimals	
+19	NonNativeNotSupported	this instruction only works on wrapped SOL accounts		sync_native and friends need a native (wrapped SOL) token account

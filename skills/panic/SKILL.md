@@ -20,6 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/toastx/panic-at-the-program/master/
 ```sh
 panic diagnose <signature> [cluster] --json      # a transaction that failed on-chain
 panic simulate <transaction> [cluster] --json    # an unsent transaction, base64 or base58; it need not be signed
+panic explain <error>                            # the long-form page for an error: causes ranked by how often each was the fix, with code
 ```
 
 - `cluster` is `localnet`, `devnet` (the default), `testnet`, `mainnet`, a name saved with `panic rpc add`, or an RPC URL.
@@ -54,6 +55,8 @@ panic simulate <transaction> [cluster] --json    # an unsent transaction, base64
   "logs": [ "...the failing instruction's logs..." ]
 }
 ```
+
+When `explain` is set, run it (`panic explain anchor.2006`) before guessing: the page lists the error's common causes, most frequent first, with the code for each fix, so check them in order. `panic explain` also takes the raw message, `panic explain "custom program error: 0x7d6"`, when you have no signature to diagnose.
 
 Read it in this order: `action`, then `fix`, then any `accounts[].findings`. A finding names the exact account, and the note behind it carries `expected` against `actual`. `error.source` is the file and line where the program threw, and `error.account` is the account an Anchor constraint rejected.
 

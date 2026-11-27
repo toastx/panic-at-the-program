@@ -93,6 +93,7 @@ It lives in [`skills/panic/SKILL.md`](skills/panic/SKILL.md). Agents can also ca
 panic diagnose <signature> [cluster] --json    # a failed transaction, as JSON
 panic diagnose <signature> [cluster]           # the same, as the AI-export markdown
 panic simulate <base64-tx> [cluster]           # an unsent transaction, simulated and diagnosed
+panic explain <error>                          # the long-form page, like rustc --explain
 panic mcp                                      # an MCP server on stdio
 ```
 

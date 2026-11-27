@@ -33,6 +33,9 @@ fn main() -> io::Result<()> {
     if signature.as_deref() == Some("mcp") {
         return mcp::serve();
     }
+    if signature.as_deref() == Some("explain") {
+        return explain(&args.collect::<Vec<_>>().join(" "));
+    }
     if let Some(command @ ("diagnose" | "simulate")) = signature.as_deref() {
         return headless(command, &args.collect::<Vec<_>>());
     }
@@ -383,6 +386,24 @@ fn rpc_command(args: &[String]) -> io::Result<()> {
 /// `panic diagnose <signature> [cluster] [--json]` and
 /// `panic simulate <transaction> [cluster] [--json]`: the diagnosis on stdout,
 /// for scripts and agents. Markdown by default, the same text as the AI export.
+/// `panic explain <error>`: the long-form page, like `rustc --explain`. With
+/// nothing to explain, the list of pages.
+fn explain(query: &str) -> io::Result<()> {
+    use app::errors::explain;
+    if let Some((_, page)) = Some(query).filter(|q| !q.is_empty()).and_then(explain::lookup) {
+        print!("{page}");
+        return Ok(());
+    }
+    if !query.is_empty() {
+        eprintln!("no page for `{query}`\n");
+    }
+    println!("usage: panic explain <error>   an id, name, Anchor code or runtime message\n");
+    for (id, name) in explain::index() {
+        println!("  {id:<36} {name}");
+    }
+    std::process::exit(if query.is_empty() { 0 } else { 1 });
+}
+
 fn headless(command: &str, args: &[String]) -> io::Result<()> {
     let json = args.iter().any(|arg| arg == "--json");
     let positional: Vec<&String> = args.iter().filter(|arg| *arg != "--json").collect();

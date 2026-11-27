@@ -11,7 +11,38 @@ pub fn runtime_rows() -> impl Iterator<Item = Known> {
     named(RUNTIME)
 }
 
+/// What each variant prints, regenerated alongside [`RUNTIME`].
+const SAID: &str = include_str!("said.tsv");
+
 /// A runtime error by the name the RPC reports it under.
 pub fn runtime(name: &str) -> Option<Known> {
     runtime_rows().find(|known| known.name == name)
 }
+
+/// The variant whose printed text `text` contains, `failed: invalid account
+/// data for instruction` → `InvalidAccountData`. Longest wins: some texts
+/// are prefixes of others.
+pub fn variant(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    SAID.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('\t'))
+        .chain(VM.iter().copied())
+        .filter(|(said, _)| text.contains(&said.to_lowercase()))
+        .max_by_key(|(said, _)| said.len())
+        .map(|(_, name)| name)
+}
+
+/// What the VM prints on a `Program … failed:` line in place of the error's own
+/// text (solana-sbpf 0.21 `EbpfError`, solana-syscalls 4.1 `SyscallError`).
+const VM: [(&str, &str); 6] = [
+    ("exceeded CUs meter at BPF instruction", "ComputationalBudgetExceeded"),
+    ("SBF program panicked", "ProgramFailedToComplete"),
+    ("Access violation in", "ProgramFailedToComplete"),
+    ("divide by zero at BPF instruction", "ProgramFailedToComplete"),
+    ("division overflow at BPF instruction", "ProgramFailedToComplete"),
+    (
+        "Invoked an instruction with data that is too large",
+        "ProgramFailedToComplete",
+    ),
+];

@@ -2315,7 +2315,12 @@ fn mcp_answers_requests_and_ignores_notifications() {
         .collect();
     assert_eq!(
         names,
-        ["diagnose_transaction", "simulate_transaction", "inspect_account"]
+        [
+            "diagnose_transaction",
+            "simulate_transaction",
+            "explain_error",
+            "inspect_account"
+        ]
     );
     assert_eq!(tools["id"], 7);
 
@@ -2676,4 +2681,188 @@ fn far_off_custom_codes_are_not_called_anchor_user_errors() {
     let (name, _, _) = diagnose::infer_custom(0xa5000000, None);
     assert_eq!(name, "custom program error 2768240640");
     assert_eq!(anchor::user_code(6001), Some(1));
+}
+
+/// Diagnoses every pasted log in a questions file: `PANIC_CORPUS=in.json
+/// PANIC_CORPUS_OUT=out.json cargo test corpus -- --ignored`.
+#[test]
+#[ignore = "corpus"]
+fn corpus() {
+    workspace::use_text("");
+    let input = std::env::var("PANIC_CORPUS").expect("PANIC_CORPUS");
+    let questions: Vec<Value> = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    let results: Vec<Value> = questions
+        .iter()
+        .map(|q| {
+            let cases = suite::cases(q["body"].as_str().unwrap_or_default());
+            let verdicts: Vec<Value> = cases
+                .iter()
+                .map(|case| ai::json(&ai::analyze("corpus", "tests", &suite::transaction_json(case))))
+                .collect();
+            json!({"id": q["id"], "cases": verdicts})
+        })
+        .collect();
+    std::fs::write(
+        std::env::var("PANIC_CORPUS_OUT").unwrap(),
+        serde_json::to_vec_pretty(&results).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn pasted_error_text_is_diagnosed_without_logs() {
+    let verdict = |text: &str| {
+        let case = suite::cases(text)
+            .pop()
+            .unwrap_or_else(|| panic!("nothing read from {text:?}"));
+        ai::json(&ai::analyze("text", "tests", &suite::transaction_json(&case)))
+    };
+    let simulation = verdict(
+        "Error: failed to send transaction: Transaction simulation failed: Error processing Instruction 1: custom\nprogram error: 0x1771",
+    );
+    assert_eq!(simulation["diagnostic"], "custom.6001");
+    assert_eq!(simulation["confidence"], "low", "no program, no name");
+    assert!(simulation["fix"].as_str().unwrap().contains("error.logs"));
+
+    let anchor = verdict(
+        "Error: AnchorError caused by account: vault. Error Code: ConstraintSeeds. Error Number: 2006. Error Message: A seeds constraint was violated.",
+    );
+    assert_eq!(anchor["diagnostic"], "anchor.2006");
+    assert_eq!(anchor["error"]["account"], "vault");
+
+    let printed = verdict("SendTransactionError: Error processing Instruction 0: incorrect program id for instruction");
+    assert_eq!(printed["diagnostic"], "runtime.IncorrectProgramId");
+    assert!(printed["fix"].as_str().unwrap().contains("Token-2022"));
+
+    let json_err = verdict(r#"{ err: { InstructionError: [ 2, { Custom: 6001 } ] } }"#);
+    assert_eq!(json_err["diagnostic"], "custom.6001");
+
+    assert_eq!(
+        verdict("RPC Error: Transaction simulation failed: Blockhash not found")["action"],
+        "retry"
+    );
+
+    let junk = verdict(
+        r#"'Program Vau1t11111111111111111111111111111111111 invoke [1]', 'Program Vau1t11111111111111111111111111111111111 failed: custom program error: 0x7d3'], 'unitsConsumed': 35830}"#,
+    );
+    assert_eq!(junk["diagnostic"], "anchor.2003", "{junk}");
+}
+
+#[test]
+fn every_explain_page_is_whole_and_reachable() {
+    use crate::app::errors::explain;
+    for (id, name) in explain::index() {
+        let page = explain::page(id).unwrap();
+        assert!(
+            page.starts_with(&format!("# error[{id}]: ")),
+            "{id}: heading names another id"
+        );
+        assert!(!name.is_empty(), "{id}: no name in the heading");
+        assert!(page.contains("## Common causes"), "{id}: no causes");
+        assert!(page.contains("solana.stackexchange.com/q/"), "{id}: no sources");
+        assert_eq!(explain::lookup(id).unwrap().0, id);
+        assert_eq!(explain::lookup(name).unwrap().0, id, "{id}: not found by its name");
+    }
+    let id = |query: &str| explain::lookup(query).map(|(id, _)| id);
+    assert_eq!(id("0x7d6"), Some("anchor.2006"));
+    assert_eq!(id("2006"), Some("anchor.2006"));
+    assert_eq!(
+        id("Error processing Instruction 0: custom program error: 0x65"),
+        Some("anchor.101")
+    );
+    assert_eq!(
+        id("failed: incorrect program id for instruction"),
+        Some("runtime.IncorrectProgramId")
+    );
+    assert_eq!(id("not an error"), None);
+
+    // A diagnosis points at its page, the way rustc points at `--explain`.
+    let case = suite::cases("Error: AnchorError caused by account: vault. Error Code: ConstraintSeeds. Error Number: 2006. Error Message: A seeds constraint was violated.").pop().unwrap();
+    let tx = ai::analyze("text", "tests", &suite::transaction_json(&case));
+    assert_eq!(ai::json(&tx)["explain"], "panic explain anchor.2006");
+    assert!(ai::markdown(&tx).contains("run `panic explain anchor.2006`"));
+}
+
+#[test]
+fn explain_pages_quote_each_error_exactly_as_it_is_logged() {
+    use crate::app::errors::explain;
+    for (id, name) in explain::index() {
+        let page = explain::page(id).unwrap();
+        let shows = page
+            .split("## How it shows up")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .unwrap_or_else(|| panic!("{id}: no `How it shows up` section"));
+        if let Some(code) = id.strip_prefix("anchor.") {
+            let code: u32 = code.parse().unwrap();
+            let known = anchor::lookup(code).unwrap_or_else(|| panic!("{id}: not in Anchor's table"));
+            assert_eq!(name, known.name, "{id}: heading names another error");
+            let line = format!(
+                "Error Code: {}. Error Number: {code}. Error Message: {}.",
+                known.name, known.message
+            );
+            assert!(
+                shows.contains(&line),
+                "{id}: log line differs from Anchor's\n  want: {line}"
+            );
+            assert!(
+                shows.contains(&format!("custom program error: {code:#x}")),
+                "{id}: wrong hex code"
+            );
+        } else {
+            let variant = id.strip_prefix("runtime.").unwrap();
+            assert!(errors::solana::runtime(variant).is_some(), "{id}: not a runtime error");
+            assert_eq!(
+                errors::solana::variant(name),
+                Some(variant),
+                "{id}: heading is not the runtime's text"
+            );
+            assert_eq!(
+                errors::solana::variant(shows),
+                Some(variant),
+                "{id}: the quoted lines do not resolve to the error"
+            );
+        }
+
+        // The counts add up: per cause, to the total, to the questions cited.
+        let total: usize = page
+            .split("From ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{id}: no `From N` total"));
+        let causes: usize = page
+            .lines()
+            .filter(|line| line.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) && line.contains("**"))
+            .filter_map(|line| line.rsplit_once('(')?.1.strip_suffix(')')?.parse::<usize>().ok())
+            .sum();
+        let cited = page.matches("/q/").count();
+        assert_eq!(causes, total, "{id}: causes add up to {causes}, the page says {total}");
+        assert_eq!(cited, total, "{id}: cites {cited} questions, the page says {total}");
+    }
+}
+
+#[test]
+fn runtime_lines_that_name_the_account_reach_the_diagnosis() {
+    let pasted = r#"logs: ["Program Vau1t11111111111111111111111111111111111 invoke [1]", "Program log: Instruction: Withdraw", "5Kd3NBUAdUnhyzenEwVLy9pBKxSwXvE9FMPyR4UKZvpe's writable privilege escalated", 'Program Vau1t11111111111111111111111111111111111 failed: Cross-program invocation with unauthorized signer or writable account']"#;
+    let case = suite::cases(pasted).pop().expect("read");
+    let out = ai::json(&ai::analyze("text", "tests", &suite::transaction_json(&case)));
+    assert_eq!(out["diagnostic"], "runtime.PrivilegeEscalation");
+    assert!(out["fix"].as_str().unwrap().contains("mark it mut"), "{out}");
+    assert!(
+        out["fix"]
+            .as_str()
+            .unwrap()
+            .contains("5Kd3NBUAdUnhyzenEwVLy9pBKxSwXvE9FMPyR4UKZvpe"),
+        "{out}"
+    );
+    assert_eq!(out["explain"], "panic explain runtime.PrivilegeEscalation");
+
+    let missing = suite::cases("Program Vau1t11111111111111111111111111111111111 invoke [1]\nUnknown program 11111111111111111111111111111111\nProgram Vau1t11111111111111111111111111111111111 failed: An account required by the instruction is missing").pop().unwrap();
+    let out = ai::json(&ai::analyze("text", "tests", &suite::transaction_json(&missing)));
+    assert!(out["fix"].as_str().unwrap().contains("System Program"), "{out}");
+
+    let panicked = suite::cases("Program Vau1t11111111111111111111111111111111111 invoke [1]\nProgram log: panicked at programs/vault/src/lib.rs:9:5:\nProgram log: attempt to add with overflow\nProgram Vau1t11111111111111111111111111111111111 failed: SBF program panicked").pop().unwrap();
+    let out = ai::json(&ai::analyze("text", "tests", &suite::transaction_json(&panicked)));
+    assert_eq!(out["error"]["id"], "runtime.ProgramFailedToComplete", "{out}");
 }
