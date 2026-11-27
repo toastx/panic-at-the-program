@@ -412,18 +412,27 @@ fn headless(command: &str, args: &[String]) -> io::Result<()> {
         [input, cluster] => (input.as_str(), cluster.as_str()),
         _ => {
             eprintln!(
-                "usage: panic diagnose <signature> [cluster] [--json]\n       panic simulate <transaction> [cluster] [--json]"
+                "usage: panic diagnose <signature> [cluster] [--json]\n       panic diagnose - [cluster] [--json]    an error pasted on stdin\n       panic simulate <transaction> [cluster] [--json]"
             );
             std::process::exit(2);
         }
     };
-    let outcome = match command {
-        "diagnose" => ai::load(cluster, input).map(|tx| match json {
+    let tx = match (command, input) {
+        ("diagnose", "-") => {
+            let mut text = String::new();
+            io::Read::read_to_string(&mut io::stdin(), &mut text)?;
+            Some(ai::read(cluster, &text))
+        }
+        ("diagnose", signature) => Some(ai::load(cluster, signature)),
+        _ => None,
+    };
+    let outcome = match tx {
+        Some(tx) => tx.map(|tx| match json {
             true => ai::json(&tx).to_string(),
             false => ai::markdown(&tx),
         }),
         // A simulation has no markdown of its own: it is the JSON either way.
-        _ => ai::simulate(cluster, input).map(|value| match json {
+        None => ai::simulate(cluster, input).map(|value| match json {
             true => value.to_string(),
             false => serde_json::to_string_pretty(&value).unwrap_or_default(),
         }),

@@ -1,0 +1,11 @@
+# story: a bot builds the instruction by hand and forgets Anchor's 8-byte discriminator
+# expect: anchor.101 fix_transaction
+SendTransactionError: Simulation failed.
+Message: Transaction simulation failed: Error processing Instruction 0: custom program error: 0x65.
+Logs:
+[
+  "Program Escrow1111111111111111111111111111111111111 invoke [1]",
+  "Program log: AnchorError occurred. Error Code: InstructionFallbackNotFound. Error Number: 101. Error Message: Fallback functions are not supported.",
+  "Program Escrow1111111111111111111111111111111111111 consumed 1203 of 200000 compute units",
+  "Program Escrow1111111111111111111111111111111111111 failed: custom program error: 0x65"
+].

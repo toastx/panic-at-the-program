@@ -2866,3 +2866,33 @@ fn runtime_lines_that_name_the_account_reach_the_diagnosis() {
     let out = ai::json(&ai::analyze("text", "tests", &suite::transaction_json(&panicked)));
     assert_eq!(out["error"]["id"], "runtime.ProgramFailedToComplete", "{out}");
 }
+
+/// Every file in `scenarios/` is an error as someone would paste it, with the
+/// diagnosis and action panic should reach: `# expect: anchor.2006 fix_transaction`.
+#[test]
+fn scenarios_reach_their_expected_diagnosis() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    paths.retain(|path| path.extension().is_some_and(|ext| ext == "txt"));
+    paths.sort();
+    assert!(paths.len() >= 16, "scenarios went missing");
+    let mut wrong = Vec::new();
+    for path in paths {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let expect = text
+            .lines()
+            .find_map(|line| line.strip_prefix("# expect: "))
+            .expect("an expect line");
+        let (diagnostic, action) = expect.split_once(' ').unwrap();
+        let out = ai::json(&ai::read("localnet", &text).unwrap());
+        if out["diagnostic"] != diagnostic || out["action"] != action {
+            wrong.push(format!(
+                "{}: got {} {}",
+                path.display(),
+                out["diagnostic"],
+                out["action"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

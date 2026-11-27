@@ -1,0 +1,9 @@
+# story: the test suite runs "initialize" twice against the same PDA
+# expect: account.in_use fix_transaction
+Program Escrow1111111111111111111111111111111111111 invoke [1]
+Program log: Instruction: Initialize
+Program 11111111111111111111111111111111 invoke [2]
+Allocate: account Address { address: 3vZ67CGoRYkuT76TtpRiThpKYaGDhKYCYSU4x1oK1Ung, base: None } already in use
+Program 11111111111111111111111111111111 failed: custom program error: 0x0
+Program Escrow1111111111111111111111111111111111111 consumed 7744 of 200000 compute units
+Program Escrow1111111111111111111111111111111111111 failed: custom program error: 0x0

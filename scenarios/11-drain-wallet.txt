@@ -1,0 +1,3 @@
+# story: "send max" transfers the whole balance but forgets the fee
+# expect: runtime.InsufficientFundsForRent fund_account
+WalletSendTransactionError: failed to send transaction: Transaction simulation failed: Transaction results in an account (0) with insufficient funds for rent

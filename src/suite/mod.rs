@@ -320,13 +320,16 @@ pub fn failed_signatures(output: &str, cluster: &str) -> Vec<String> {
     found
 }
 
-/// The runtime's own lines name the account a CPI failed on; they do not
-/// start with `Program `.
-const RUNTIME_LINES: [&str; 4] = [
+/// Lines the runtime and the System Program log without a `Program ` prefix:
+/// the account a CPI failed on, and why an account could not be created or paid.
+const RUNTIME_LINES: [&str; 7] = [
     "'s signer privilege escalated",
     "'s writable privilege escalated",
     "Instruction references an unknown account ",
     "Unknown program ",
+    "Allocate: account ",
+    "Create Account: account ",
+    "Transfer: insufficient lamports ",
 ];
 
 fn log_line(line: &str) -> Option<&str> {

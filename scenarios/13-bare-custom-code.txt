@@ -1,0 +1,3 @@
+# story: someone pastes only the toast their wallet showed
+# expect: custom.6000 fix_transaction
+Transaction failed: custom program error: 0x1770

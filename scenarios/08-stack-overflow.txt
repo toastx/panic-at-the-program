@@ -1,0 +1,7 @@
+# story: a 14-account Accounts struct with two large accounts unboxed
+# expect: stack.overflow fix_transaction
+Program Escrow1111111111111111111111111111111111111 invoke [1]
+Program log: Instruction: OpenPosition
+Program Escrow1111111111111111111111111111111111111 consumed 38291 of 200000 compute units
+Program failed to complete: Access violation in stack frame 5 at address 0x200005ff8 of size 8
+Program Escrow1111111111111111111111111111111111111 failed: Program failed to complete

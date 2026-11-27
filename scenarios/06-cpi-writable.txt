@@ -1,0 +1,7 @@
+# story: the vault is passed read-only, then a CPI to Token tries to debit it
+# expect: runtime.PrivilegeEscalation fix_transaction
+Program Escrow1111111111111111111111111111111111111 invoke [1]
+Program log: Instruction: Withdraw
+7YttLkHDoNj9wyDur5pM1ejNaAvT9X4eqaYcHQqtj2G5's writable privilege escalated
+Program Escrow1111111111111111111111111111111111111 consumed 11840 of 200000 compute units
+Program Escrow1111111111111111111111111111111111111 failed: Cross-program invocation with unauthorized signer or writable account
