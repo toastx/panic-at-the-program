@@ -26,10 +26,12 @@ pub enum LogId {
     NameLogged,
     NamePatpToml,
     NameUnnamed,
+    PrivilegeEscalated,
     ProgramPanic,
     SignatureMissing,
     Slippage,
     StackOverflow,
+    UnknownAccount,
     ValueMismatch,
 }
 
@@ -47,10 +49,12 @@ impl LogId {
             Self::NameLogged => "name.logged",
             Self::NamePatpToml => "name.patp_toml",
             Self::NameUnnamed => "name.unnamed",
+            Self::PrivilegeEscalated => "privilege.escalated",
             Self::ProgramPanic => "program.panic",
             Self::SignatureMissing => "signature.missing",
             Self::Slippage => "slippage",
             Self::StackOverflow => "stack.overflow",
+            Self::UnknownAccount => "account.unknown",
             Self::ValueMismatch => "value.mismatch",
         }
     }

@@ -1618,6 +1618,12 @@ fn diagnostic(tx: &Tx, failure: &Failure) -> Vec<Line<'static>> {
             .filter(|note| note.tier != Tier::Span)
             .flat_map(diagnostic_note),
     );
+    if let Some(id) = crate::ai::explain_id(failure) {
+        lines.push(Line::from(vec![
+            Span::styled("   = more: ", Style::new().fg(theme().muted)),
+            Span::styled(format!("panic explain {id}"), Style::new().fg(theme().accent)),
+        ]));
+    }
     lines
 }
 

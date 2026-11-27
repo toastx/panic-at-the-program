@@ -103,6 +103,19 @@ pub fn failure(err: &Value, nodes: &[Node], logs: &[String], cu: u32, cu_limit: 
             format!("program-defined error #{index} — check the program's error enum"),
         ));
     }
+    if let (Code::Custom(n), DiagnosticId::Program { .. }) = (&code, &id)
+        && node.is_none()
+        && anchor.number != Some(*n)
+    {
+        notes.push(Note::new(
+            DiagnosticId::Log(LogId::NameUnnamed),
+            Tier::Help,
+            format!(
+                "the error text does not say which program raised {n:#x} — read the transaction's logs \
+                 (`error.logs`, or `await error.getLogs()`), or send it with skipPreflight and diagnose its signature"
+            ),
+        ));
+    }
     // Superseded by the IDL's declared signer roles, when there are any.
     if let (Code::Named(name), Some(index)) = (&code, node)
         && name == "MissingRequiredSignature"
@@ -132,9 +145,18 @@ pub fn failure(err: &Value, nodes: &[Node], logs: &[String], cu: u32, cu_limit: 
     })
 }
 
+/// A runtime error by its variant name, whether it came as `IncorrectProgramId`
+/// or as the text it prints, `incorrect program id for instruction`.
+fn named(name: &str) -> Code {
+    match errors::solana::runtime(name) {
+        Some(_) => Code::Named(name.to_string()),
+        None => Code::Named(errors::solana::variant(name).unwrap_or(name).to_string()),
+    }
+}
+
 fn classify(err: &Value) -> Option<(Option<usize>, Code)> {
     if let Some(name) = err.as_str() {
-        return Some((None, Code::Named(name.to_string())));
+        return Some((None, named(name)));
     }
     let (key, value) = err.as_object()?.iter().next()?;
     if key != "InstructionError" {
@@ -143,7 +165,7 @@ fn classify(err: &Value) -> Option<(Option<usize>, Code)> {
     let parts = value.as_array()?;
     let index = parts.first().and_then(Value::as_u64).map(|i| i as usize);
     let code = match parts.get(1) {
-        Some(Value::String(name)) => Code::Named(name.clone()),
+        Some(Value::String(name)) => named(name),
         Some(Value::Object(map)) => match map.iter().next() {
             Some((name, code)) if name == "Custom" => Code::Custom(code.as_u64().unwrap_or(0) as u32),
             Some((name, detail)) => Code::Other(format!("{name}: {detail}")),

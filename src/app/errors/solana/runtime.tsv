@@ -4,7 +4,7 @@ AccountLoadedTwice	a `Pubkey` appears twice in the transaction's `account_keys`	
 AccountNotFound	attempt to debit an account but found no record of a prior credit	Uninitialized	the account does not exist on this cluster — create it, or check the cluster
 ProgramAccountNotFound	attempt to load a program that does not exist	Address	nothing is deployed at that program id on this cluster — check the id and the cluster
 InsufficientFundsForFee	the from `Pubkey` does not have sufficient balance to pay the fee to schedule the transaction	Insufficient	the fee payer cannot cover the fee — fund it before retrying
-InvalidAccountForFee	this account may not be used to pay transaction fees		
+InvalidAccountForFee	this account may not be used to pay transaction fees		the fee payer cannot pay fees — it must be a system-owned account holding SOL, not a PDA, token account or program-owned account
 AlreadyProcessed	the bank has seen this transaction before	Already	this transaction already landed — reuse the earlier signature instead of resending
 BlockhashNotFound	the bank has not seen the given `recent_blockhash` or the transaction is too old and the `recent_blockhash` has been discarded	Expired	the blockhash expired before the transaction landed — fetch a fresh one and re-sign
 CallChainTooDeep	loader call chain is too deep		
@@ -29,7 +29,7 @@ InvalidRentPayingAccount	transaction leaves an account with a lower balance than
 WouldExceedMaxVoteCostLimit	transaction would exceed max Vote Cost Limit		
 WouldExceedAccountDataTotalLimit	transaction would exceed total account data limit		
 DuplicateInstruction	transaction contains a duplicate instruction that is not allowed		the transaction repeats an instruction that may only appear once
-InsufficientFundsForRent	transaction results in an account with insufficient funds for rent	Rent	fund the account to the rent-exempt minimum before creating it
+InsufficientFundsForRent	transaction results in an account with insufficient funds for rent	Rent	an account would be left with some lamports but less than its rent-exempt minimum — keep at least the minimum in it, or move everything out, fees included, to close it
 MaxLoadedAccountsDataSizeExceeded	transaction exceeded max loaded accounts data size cap		the accounts loaded exceed the per-transaction cap — raise it with ComputeBudget::SetLoadedAccountsDataSizeLimit, or pass fewer
 InvalidLoadedAccountsDataSizeLimit	loadedAccountsDataSizeLimit set for transaction must be greater than 0		
 ResanitizationNeeded	sanitized transaction differed before/after feature activation		
@@ -37,12 +37,12 @@ ProgramExecutionTemporarilyRestricted	program execution is temporarily restricte
 UnbalancedTransaction	the total balance before the transaction does not equal the total balance after the transaction		
 ProgramCacheHitMaxLimit	program cache hit max limit		
 CommitCancelled	commit cancelled internally		
-InvalidArgument	the runtime rejected an argument		the program rejected an argument — check the instruction data against what the deployed program expects
+InvalidArgument	the runtime rejected an argument		the program rejected an argument — a System Program transfer from an account that carries data or that your program owns fails this way: move its lamports directly with sub_lamports and add_lamports instead
 InvalidInstructionData	an instruction's data contents were invalid	Instruction	the program could not decode the instruction data — regenerate the client from the deployed IDL
-InvalidAccountData	the program rejected an account's data		an account's data is not what the program expects — the wrong account, an uninitialized one, or a stale layout
+InvalidAccountData	the program rejected an account's data		an account's data is not what the program expects — on a token transfer, usually a wallet passed where its token account belongs, or a token account that does not exist yet: create the associated token account first. Otherwise the wrong account, an uninitialized one, or a stale layout
 AccountDataTooSmall	the account's data is smaller than required		the account is smaller than the program needs — allocate it with the right space, or realloc
 InsufficientFunds	an account does not hold enough lamports	Insufficient	
-IncorrectProgramId	the account did not have the expected program id	Address	the account is not owned by the program this instruction expects — check you passed the right one
+IncorrectProgramId	the account did not have the expected program id	Address	an account belongs to a different program than this instruction expects — most often a Token-2022 mint or token account used with the Token program, or the reverse: pass the token program that owns the mint. Or the mint is not created, or not confirmed yet
 MissingRequiredSignature	an account that must sign did not sign	NotSigner	
 AccountAlreadyInitialized	an initialize instruction was sent to an account that has already been initialized	Already	the account is already initialised — change the seed, or use init_if_needed
 UninitializedAccount	an attempt to operate on an account that hasn't been initialized	Uninitialized	run the instruction that creates this account before using it
@@ -66,19 +66,19 @@ ExecutableLamportChange	executable account's lamports modified
 ExecutableAccountNotRentExempt	executable accounts must be rent exempt	Rent	the program account is below the rent-exempt minimum — fund it
 UnsupportedProgramId	unsupported program id	Address	that address is not an executable program on this cluster
 CallDepth	cross-program invocation call depth too deep		the CPI chain is deeper than the runtime allows — flatten the calls
-MissingAccount	an account required by the instruction is missing	Instruction	an account the instruction needs was not passed — check the account list against what the program expects
+MissingAccount	an account required by the instruction is missing	Instruction	an account a CPI needs was not passed in — usually the System Program, or the program being called: add it to the instruction's accounts
 ReentrancyNotAllowed	cross-program invocation reentrancy not allowed for this instruction		a program re-entered itself through a CPI — restructure so it is called once
 MaxSeedLengthExceeded	length of the seed is too long for address generation	Seeds	a seed is over 32 bytes — hash it before passing it as a seed
-InvalidSeeds	provided seeds do not result in a valid address	Seeds	re-derive the PDA: same seeds, same bump, same program id
+InvalidSeeds	provided seeds do not result in a valid address	Seeds	re-derive the PDA: check the seed order and values, the owner and mint passed into an ATA derivation, and the program id
 InvalidRealloc	failed to reallocate account data of this length		the realloc exceeds what one instruction may add — grow the account over several instructions
 ComputationalBudgetExceeded	the instruction ran out of compute units		
-PrivilegeEscalation	a CPI asked for more privileges than the caller had		a CPI passed an account as signer or writable that the caller had no right to — invoke_signed with the right seeds, or mark it signer/mut on the outer instruction
+PrivilegeEscalation	a CPI asked for more privileges than the caller had		a CPI passed an account as signer or writable that the caller could not: for a PDA, the seeds and bump in invoke_signed must derive exactly that address; otherwise mark the account signer or mut on the outer instruction
 ProgramEnvironmentSetupFailure	the program could not be loaded		the program could not be loaded — on localnet it is usually not deployed, or built for a different SBF toolchain; redeploy
-ProgramFailedToComplete	the program aborted — panic, unwrap, or compute exhaustion		
+ProgramFailedToComplete	the program aborted — panic, unwrap, or compute exhaustion		the program aborted without an error code — its last log lines say why: a panic, compute, stack or heap
 ProgramFailedToCompile	program failed to compile		the deployed program is not a loadable BPF binary — rebuild and redeploy
 Immutable	account is immutable		the account is immutable — it cannot be changed after creation
 IncorrectAuthority	incorrect authority provided	Unauthorized	the signer is not the authority this account stores
-BorshIoError	failed to serialize or deserialize account data		the program could not (de)serialize account data — check the struct matches the deployed layout
+BorshIoError	failed to serialize or deserialize account data		the program could not (de)serialize account data — the struct differs from the deployed layout, or the account was not created or confirmed yet when this transaction ran
 AccountNotRentExempt	an account was left below the rent-exempt minimum	Rent	the instruction left the account below the rent-exempt minimum — fund it, or move less out of it
 InvalidAccountOwner	invalid account owner	WrongOwner	the account's owner is not the program the instruction expects
 ArithmeticOverflow	program arithmetic overflowed	Overflow	the program's arithmetic wrapped — check the amount against the decimals

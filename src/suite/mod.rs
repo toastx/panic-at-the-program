@@ -320,8 +320,24 @@ pub fn failed_signatures(output: &str, cluster: &str) -> Vec<String> {
     found
 }
 
+/// The runtime's own lines name the account a CPI failed on; they do not
+/// start with `Program `.
+const RUNTIME_LINES: [&str; 4] = [
+    "'s signer privilege escalated",
+    "'s writable privilege escalated",
+    "Instruction references an unknown account ",
+    "Unknown program ",
+];
+
 fn log_line(line: &str) -> Option<&str> {
-    let start = line.find("Program ")?;
+    let start = match RUNTIME_LINES.iter().find_map(|marker| line.find(marker)) {
+        // `<key>'s signer privilege escalated`: the key runs back to the quote.
+        Some(at) if line[at..].starts_with("'s ") => line[..at]
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(0, |i| i + 1),
+        Some(at) => at,
+        None => line.find("Program ")?,
+    };
     Some(line[start..].trim_end().trim_end_matches([',', '\'', '"', ' ']))
 }
 
@@ -346,18 +362,95 @@ fn test_name(line: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// The error text alone: pasted logs carry the quotes, brackets and fields of
+/// whatever printed them, `0x7d3'], 'unitsConsumed': 35830}`.
+fn clean(text: &str) -> &str {
+    let end = text
+        .find(['"', '\'', '`', '\\', '[', ']', '{', '}'])
+        .unwrap_or(text.len());
+    text[..end].trim().trim_end_matches(['.', ','])
+}
+
 fn error_value(index: usize, message: &str) -> Value {
-    let code = message
-        .split_once("0x")
-        .and_then(|(_, hex)| u32::from_str_radix(hex.split_whitespace().next().unwrap_or(""), 16).ok());
+    let message = clean(message);
+    let code = message.split_once("0x").and_then(|(_, hex)| {
+        let digits: String = hex.chars().take_while(char::is_ascii_hexdigit).collect();
+        u32::from_str_radix(&digits, 16).ok()
+    });
     match code {
         Some(code) => json!({"InstructionError": [index, {"Custom": code}]}),
-        None => json!({"InstructionError": [index, message.trim()]}),
+        None => json!({"InstructionError": [index, message]}),
     }
 }
 
+/// The number after `key` in `text`, skipping what is between: `Custom: 6001`,
+/// `"Custom":6001` and `Custom(6001)` all read 6001.
+fn number_after(text: &str, key: &str) -> Option<u64> {
+    let rest = &text[text.find(key)? + key.len()..];
+    let digits: String = rest
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// A failure told only by the client's error text, with no program logs:
+/// `Error processing Instruction 0: custom program error: 0x1771`, Anchor's
+/// thrown `AnchorError … Error Number: 2006`, an `InstructionError` value, or
+/// the runtime's own words, `Blockhash not found`.
+fn text_case(output: &str) -> Option<Case> {
+    let anchor = output
+        .lines()
+        .find_map(|line| line.find("AnchorError").map(|at| line[at..].trim()))
+        .filter(|line| line.contains("Error Number:"));
+    let processing = output
+        .split_once("Error processing Instruction ")
+        .and_then(|(_, rest)| {
+            let (index, message) = rest.split_once(": ")?;
+            // Pasted text wraps mid-message: `custom\nprogram error: 0x1`.
+            let message: Vec<&str> = message.split_whitespace().take(12).collect();
+            Some((index.trim().parse().ok()?, message.join(" ")))
+        });
+    let instruction = number_after(output, "InstructionError");
+    let err = if let Some((index, message)) = processing {
+        error_value(index, &message)
+    } else if let Some(number) = anchor.and_then(|line| number_after(line, "Error Number:")) {
+        json!({"InstructionError": [instruction.unwrap_or(0), {"Custom": number}]})
+    } else if let Some(custom) = output
+        .find("InstructionError")
+        .and_then(|at| number_after(&output[at..], "Custom"))
+    {
+        json!({"InstructionError": [instruction.unwrap_or(0), {"Custom": custom}]})
+    } else if let Some(at) = output.find("custom program error: 0x") {
+        error_value(0, &output[at..])
+    } else {
+        json!(output.lines().find_map(crate::app::errors::solana::variant)?)
+    };
+    Some(Case {
+        name: String::new(),
+        err,
+        // Anchor's line reads the same as the program logged it.
+        logs: Some(
+            anchor
+                .map(|line| format!("Program log: {}", clean(line)))
+                .into_iter()
+                .collect(),
+        ),
+        cu: None,
+        message: None,
+        fee: None,
+        accounts_complete: true,
+        payer_live: None,
+    })
+}
+
 pub fn cases(output: &str) -> Vec<Case> {
-    let lines: Vec<&str> = output.lines().collect();
+    // Logs pasted as one array on one line: one entry per line.
+    let split = output
+        .replace("\"Program ", "\n\"Program ")
+        .replace("'Program ", "\n'Program ");
+    let lines: Vec<&str> = split.lines().collect();
     let names: Vec<(usize, String)> = lines
         .iter()
         .enumerate()
@@ -371,6 +464,9 @@ pub fn cases(output: &str) -> Vec<Case> {
     for (index, raw) in lines.iter().enumerate() {
         let Some(line) = log_line(raw) else { continue };
         let Some(rest) = line.strip_prefix("Program ") else {
+            if let Some((logs, _)) = open.as_mut() {
+                logs.push(line.to_string());
+            }
             continue;
         };
 
@@ -421,6 +517,12 @@ pub fn cases(output: &str) -> Vec<Case> {
         if !cases.iter().any(|seen| seen.logs == case.logs) {
             cases.push(case);
         }
+    }
+    if cases.is_empty()
+        && let Some(mut case) = text_case(output)
+    {
+        case.name = nearest_name(&names, 0, 0);
+        cases.push(case);
     }
     cases
 }

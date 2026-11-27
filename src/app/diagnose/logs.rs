@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::app::errors::Class;
+use crate::ui::widgets::short;
 
 pub struct Panic {
     pub source: Option<String>,
@@ -121,6 +122,51 @@ pub fn log_notes(code: &Code, logs: &[String], cu: u32, cu_limit: u32) -> Vec<No
         ));
     }
 
+    // The runtime names the account a CPI failed on, the line before the error.
+    for line in logs {
+        let fix = |id, text: String, key: &str| {
+            Note::new(DiagnosticId::Log(id), Tier::Fix, text).values(None, Some(key.to_string()))
+        };
+        if let Some(key) = line.strip_suffix("'s writable privilege escalated") {
+            out.push(fix(
+                LogId::PrivilegeEscalated,
+                format!(
+                    "a CPI passes {} as writable, but this instruction got it read-only — mark it mut",
+                    short(key)
+                ),
+                key,
+            ));
+        } else if let Some(key) = line.strip_suffix("'s signer privilege escalated") {
+            out.push(fix(
+                LogId::PrivilegeEscalated,
+                format!(
+                    "a CPI passes {} as a signer, but it did not sign and this program did not sign for it — \
+                     the invoke_signed seeds must derive exactly this address",
+                    short(key)
+                ),
+                key,
+            ));
+        } else if let Some(key) = line.strip_prefix("Instruction references an unknown account ") {
+            out.push(fix(
+                LogId::UnknownAccount,
+                format!(
+                    "a CPI uses {}, which was not passed to this instruction — add it to the accounts",
+                    short(key)
+                ),
+                key,
+            ));
+        } else if let Some(id) = line.strip_prefix("Unknown program ") {
+            out.push(fix(
+                LogId::UnknownAccount,
+                format!(
+                    "a CPI calls {}, which was not passed to this instruction — add the program to the accounts",
+                    crate::app::solana::program_name(id)
+                ),
+                id,
+            ));
+        }
+    }
+
     if text.contains("slippage") {
         out.push(note(
             LogId::Slippage,
@@ -140,7 +186,7 @@ pub fn log_notes(code: &Code, logs: &[String], cu: u32, cu_limit: u32) -> Vec<No
     if text.contains("out of memory") || (text.contains("memory allocation") && text.contains("failed")) {
         out.push(note(
             LogId::HeapExhausted,
-            "the heap ran out — avoid growing Vecs and clones, or request more with ComputeBudget::RequestHeapFrame"
+            "the heap ran out — avoid growing Vecs and clones, or request more with ComputeBudget::RequestHeapFrame; malformed instruction data can also make decoding ask for a huge buffer"
                 .to_string(),
         ));
     }
