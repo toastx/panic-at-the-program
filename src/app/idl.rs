@@ -421,7 +421,7 @@ fn anchor_type(value: &Value) -> Type {
     }
     if let Some(array) = value.get("array").and_then(Value::as_array) {
         let len = array.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
-        return Type::Array(Box::new(anchor_type(&array[0])), len);
+        return Type::Array(Box::new(array.first().map_or(Type::Unknown, anchor_type)), len);
     }
     if let Some(defined) = value.get("defined") {
         let name = defined
@@ -741,15 +741,20 @@ fn read(kind: &Type, data: &[u8], cursor: &mut usize) -> Option<String> {
         },
         Type::List(inner) => {
             let len = u32::from_le_bytes(take(data, cursor, 4)?.try_into().ok()?) as usize;
-            let items: Vec<String> = (0..len).filter_map(|_| read(inner, data, cursor)).collect();
-            format!("[{}]", items.join(", "))
+            read_items(inner, len, data, cursor)?
         }
-        Type::Array(inner, len) => {
-            let items: Vec<String> = (0..*len).filter_map(|_| read(inner, data, cursor)).collect();
-            format!("[{}]", items.join(", "))
-        }
+        Type::Array(inner, len) => read_items(inner, *len, data, cursor)?,
         Type::Defined(_) | Type::Unknown => return None,
     })
+}
+
+fn read_items(kind: &Type, len: usize, data: &[u8], cursor: &mut usize) -> Option<String> {
+    // An item takes at least a byte, so this length is corrupt.
+    if len > data.len() {
+        return None;
+    }
+    let items: Option<Vec<String>> = (0..len).map(|_| read(kind, data, cursor)).collect();
+    Some(format!("[{}]", items?.join(", ")))
 }
 
 fn hex(bytes: &[u8]) -> String {

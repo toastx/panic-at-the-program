@@ -3137,3 +3137,58 @@ fn a_failing_suite_is_never_reported_as_passing() {
         );
     }
 }
+
+#[test]
+fn a_nonsense_depth_in_the_logs_is_survived() {
+    let lines = |depth: &str| {
+        vec![
+            "Program Outer invoke [1]".to_string(),
+            format!("Program Inner invoke [{depth}]"),
+            "Program Inner failed: custom program error: 0x1".to_string(),
+            "Program Outer failed: custom program error: 0x1".to_string(),
+        ]
+    };
+    for (depth, inner) in [("0", 0), ("2", 1), ("99999999999999", 1)] {
+        let value = json!({"result": {"meta": {"err": "x", "logMessages": lines(depth)}}});
+        let depths: Vec<usize> = solana::parse("s", "c", &value).nodes.iter().map(|n| n.depth).collect();
+        assert_eq!(depths, [0, inner], "invoke [{depth}]");
+    }
+}
+
+#[test]
+fn a_pasted_log_with_a_nonsense_depth_is_diagnosed() {
+    let text = "Program A invoke [1]\nProgram B invoke [99999999999999]\nProgram A invoke [1]\n\
+                Program A failed: custom program error: 0x1";
+    assert_eq!(ai::read("nonsense-depth", text).unwrap().status, Status::Failed);
+}
+
+#[test]
+fn a_list_longer_than_its_data_is_not_read() {
+    let field = |name: &str, ty: Value| json!({"name": name, "type": ty});
+    let program = idl::parse(&json!({"address": "x", "instructions": [{
+        "name": "set", "discriminator": [7], "accounts": [],
+        "args": [field("list", json!({"vec": "u16"})), field("next", json!("u8"))],
+    }]}));
+    let read = |data: &[u8]| {
+        let args = idl::instruction(&program, data).unwrap().args;
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        (args.join(" "), idl::argument_slots(&program, data).len())
+    };
+    assert_eq!(read(&[7, 1, 0, 0, 0, 5, 0, 9]), ("list=[5] next=9".to_string(), 2));
+    // Two promised, one and a half there: what follows can't be placed.
+    assert_eq!(read(&[7, 2, 0, 0, 0, 5, 0, 9]), ("list=…".to_string(), 0));
+    assert_eq!(read(&[7, 255, 255, 255, 255, 5, 0, 9]), ("list=…".to_string(), 0));
+}
+
+#[test]
+fn an_idl_array_without_a_type_is_unknown() {
+    let program = idl::parse(&json!({"address": "x", "instructions": [{
+        "name": "set", "discriminator": [7], "accounts": [],
+        "args": [{"name": "odd", "type": {"array": []}}],
+    }]}));
+    let unknown = idl::Type::Array(Box::new(idl::Type::Unknown), 0);
+    assert_eq!(program.instructions[0].args[0].ty, unknown);
+}

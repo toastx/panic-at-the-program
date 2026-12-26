@@ -284,6 +284,8 @@ pub fn parse(signature: &str, cluster: &str, value: &Value) -> Tx {
         }
         if let Some((id, tail)) = rest.split_once(" invoke [") {
             let depth: usize = tail.trim_end_matches(']').parse().unwrap_or(1);
+            // A call is at most one deeper than the one that made it.
+            let depth = depth.clamp(1, stack.len() + 1);
             let instruction = if depth == 1 {
                 let i = top_cursor;
                 top_cursor += 1;

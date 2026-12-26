@@ -2625,7 +2625,7 @@ checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 
 [[package]]
 name = "patp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "crossterm",
  "curve25519-dalek 5.0.0",
