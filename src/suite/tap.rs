@@ -394,7 +394,7 @@ pub(crate) const SIG_VERIFY: &str =
 pub(crate) const BARE_REQUEST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"sendTransaction","params":[]}"#;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
 
     use serde_json::{Value, json};
@@ -441,9 +441,11 @@ mod tests {
         assert!(super::capture(other.as_bytes(), super::SIG_VERIFY.as_bytes()).is_none());
     }
 
-    /// A stand-in validator: accounts for a snapshot, `reply` for a send. Also
-    /// returns the methods it was asked for, in order.
-    fn validator(reply: &'static str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    /// A stand-in validator: accounts for a snapshot, `reply` to any other
+    /// method. Also returns the methods it was asked for, in order.
+    pub(crate) fn validator(
+        reply: impl Fn(&str) -> String + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = upstream.local_addr().expect("addr").port();
         let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
@@ -466,7 +468,7 @@ mod tests {
                     json!({"lamports": 7, "owner": solana::SYSTEM, "executable": false, "data": ["", "base64"]});
                 let reply = match method.as_str() {
                     "getMultipleAccounts" => json!({"result": {"value": vec![wallet; accounts]}}).to_string(),
-                    _ => reply.to_string(),
+                    method => reply(method),
                 };
                 log.lock().expect("log").push(method);
                 let head = format!(
@@ -493,7 +495,7 @@ mod tests {
 
     #[test]
     fn the_tap_forwards_and_records() {
-        let (port, asked) = validator(super::SEND_ZERO_AMOUNT);
+        let (port, asked) = validator(|_| super::SEND_ZERO_AMOUNT.to_string());
         let tap = super::Tap::start(&format!("http://127.0.0.1:{port}"), &format!("127.0.0.1:{port}")).expect("tap");
         assert_eq!(
             send(&tap)["error"]["data"]["unitsConsumed"],
@@ -516,7 +518,7 @@ mod tests {
 
     #[test]
     fn a_transaction_that_landed_is_recorded_too() {
-        let (port, _) = validator(r#"{"jsonrpc":"2.0","result":"3Zx1","id":1}"#);
+        let (port, _) = validator(|_| r#"{"jsonrpc":"2.0","result":"3Zx1","id":1}"#.to_string());
         let tap = super::Tap::start(&format!("http://127.0.0.1:{port}"), &format!("127.0.0.1:{port}")).expect("tap");
         send(&tap);
         assert!(matches!(tap.record().sent.as_slice(), [super::Sent::Landed { signature, .. }] if signature == "3Zx1"));
