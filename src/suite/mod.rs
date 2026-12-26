@@ -622,9 +622,9 @@ pub fn verdict(tests: &[Test], passed: bool) -> Verdict {
 
 /// What the tap heard, in the order it was sent. A transaction that landed is
 /// read back from the validator, which must still be up.
-pub fn recorded(sent: Vec<tap::Sent>, cluster: &str) -> Vec<Test> {
-    let test = |sent| match sent {
-        tap::Sent::Refused { capture, replay } => {
+pub fn recorded(sent: Vec<(tap::Sent, Option<Replay>)>, cluster: &str) -> Vec<Test> {
+    let test = |(sent, replay)| match sent {
+        tap::Sent::Refused(capture) => {
             let mut case = captured(&capture)?;
             case.payer_live = payer_balance(&case, cluster);
             Some(Test {
@@ -632,7 +632,7 @@ pub fn recorded(sent: Vec<tap::Sent>, cluster: &str) -> Vec<Test> {
                 ..Test::from(&case)
             })
         }
-        tap::Sent::Landed { signature, replay } => {
+        tap::Sent::Landed(signature) => {
             let value = crate::app::solana::fetch(cluster, &signature).ok()?;
             // Kept with the run instead, under a name that says something.
             crate::app::solana::evict(cluster, &signature);
@@ -824,14 +824,8 @@ Error: AnchorError caused by account: vault. Error Code: ConstraintSeeds. Error 
             ..Default::default()
         };
         let sent = vec![
-            super::tap::Sent::Refused {
-                capture: refused,
-                replay: None,
-            },
-            super::tap::Sent::Landed {
-                signature: "signature".to_string(),
-                replay: None,
-            },
+            (super::tap::Sent::Refused(refused), None),
+            (super::tap::Sent::Landed("signature".to_string()), None),
         ];
         let tests = super::recorded(sent, "suite-order");
         let names: Vec<&str> = tests.iter().map(|test| test.name.as_str()).collect();

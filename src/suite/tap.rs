@@ -28,24 +28,18 @@ pub struct Capture {
     pub transaction: Option<(String, String)>,
 }
 
-/// A transaction the suite sent, and the accounts it was about to run against.
+/// How the validator answered a transaction the suite sent.
 #[derive(Clone)]
 pub enum Sent {
-    /// The validator took it. Whether it then failed is for the chain to say.
-    Landed {
-        signature: String,
-        replay: Option<Replay>,
-    },
-    Refused {
-        capture: Capture,
-        replay: Option<Replay>,
-    },
+    /// It took it, under this signature. Whether it then failed is for the chain to say.
+    Landed(String),
+    Refused(Capture),
 }
 
 #[derive(Default, Clone)]
 pub struct Record {
-    /// Oldest first.
-    pub sent: Vec<Sent>,
+    /// Oldest first, with the accounts each was about to run against.
+    pub sent: Vec<(Sent, Option<Replay>)>,
     pub programs: Accounts,
 }
 
@@ -174,9 +168,9 @@ fn serve(stream: TcpStream, upstream: &str, recorded: &Mutex<Record>) {
     // Record before replying: once the caller has its answer it may ask for
     // `record()` straight away, and parsing is cheap next to the round trip.
     if method_line.starts_with("POST")
-        && let Some(sent) = sent(&body, &reply, replay)
+        && let Some(sent) = sent(&body, &reply)
     {
-        recorded.lock().expect("record").sent.push(sent);
+        recorded.lock().expect("record").sent.push((sent, replay));
     }
     let mut stream = stream;
     let head = format!(
@@ -233,19 +227,16 @@ fn forward(upstream: &str, body: &[u8]) -> (u16, Vec<u8>) {
     }
 }
 
-fn sent(request: &[u8], reply: &[u8], replay: Option<Replay>) -> Option<Sent> {
+fn sent(request: &[u8], reply: &[u8]) -> Option<Sent> {
     if let Some(capture) = capture(request, reply) {
-        return Some(Sent::Refused { capture, replay });
+        return Some(Sent::Refused(capture));
     }
     if is_deploy(&decode(&transaction(&serde_json::from_slice(request).ok()?)?)?) {
         return None;
     }
     let reply: Value = serde_json::from_slice(reply).ok()?;
-    Some(Sent::Landed {
-        // Only `sendTransaction` answers with a bare signature.
-        signature: reply["result"].as_str()?.to_string(),
-        replay,
-    })
+    // Only `sendTransaction` answers with a bare signature.
+    Some(Sent::Landed(reply["result"].as_str()?.to_string()))
 }
 
 /// `anchor test` deploys through the same url, in hundreds of writes. Naming
@@ -516,7 +507,7 @@ pub(crate) mod tests {
             "the reply reaches the caller unchanged"
         );
         match tap.record().sent.as_slice() {
-            [super::Sent::Refused { capture, replay }] => {
+            [(super::Sent::Refused(capture), replay)] => {
                 assert_eq!(capture.cu, Some(4340));
                 assert!(replay.is_some(), "with the accounts it ran against");
             }
@@ -547,6 +538,6 @@ pub(crate) mod tests {
         let (port, _) = validator(|_| r#"{"jsonrpc":"2.0","result":"3Zx1","id":1}"#.to_string());
         let tap = super::Tap::start(&format!("http://127.0.0.1:{port}"), &format!("127.0.0.1:{port}")).expect("tap");
         send(&tap);
-        assert!(matches!(tap.record().sent.as_slice(), [super::Sent::Landed { signature, .. }] if signature == "3Zx1"));
+        assert!(matches!(tap.record().sent.as_slice(), [(super::Sent::Landed(signature), _)] if signature == "3Zx1"));
     }
 }

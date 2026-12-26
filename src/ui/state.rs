@@ -327,10 +327,7 @@ impl App {
 
     /// Whether `w` has something to open for what is loaded.
     pub fn can_what_if(&self) -> bool {
-        let Some(key) = self.loaded_key().filter(|_| self.kind == Kind::Tx) else {
-            return false;
-        };
-        self.recording.contains(&key)
+        self.kind == Kind::Tx && self.loaded_key().is_some_and(|key| self.recording.contains(&key))
     }
 
     pub fn open_what_if(&mut self) {
