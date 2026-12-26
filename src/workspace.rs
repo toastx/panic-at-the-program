@@ -141,6 +141,10 @@ pub fn idl_path(program: &str) -> Option<PathBuf> {
 }
 
 pub fn append_entry(section: &str, key: &str, value_text: &str) -> std::io::Result<()> {
+    // Tests run inside this workspace, whose patp.toml is the user's own.
+    if cfg!(test) {
+        return Ok(());
+    }
     let Some(root) = project_root() else { return Ok(()) };
     let path = NAMES
         .iter()
