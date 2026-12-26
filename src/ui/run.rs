@@ -5,6 +5,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use super::widgets::*;
 use crate::app::what_if::Recording;
+use crate::suite::Verdict;
 
 /// How a `panic test` run ended.
 pub enum Outcome {
@@ -12,7 +13,7 @@ pub enum Outcome {
     Open {
         cluster: &'static str,
         keys: Vec<String>,
-        failed: usize,
+        verdict: Verdict,
         recording: Recording,
     },
     /// The suite ran but left nothing to diagnose; lines say why.
@@ -104,7 +105,12 @@ impl Run {
     }
 
     pub fn shows_logs(&self) -> bool {
-        self.verbose || matches!(self.outcome, Some(Outcome::Nothing(_) | Outcome::Error(_)))
+        self.verbose
+            || match &self.outcome {
+                None => false,
+                Some(Outcome::Open { verdict, .. }) => *verdict == Verdict::Assertion,
+                Some(Outcome::Nothing(_) | Outcome::Error(_)) => true,
+            }
     }
 
     fn elapsed(&self) -> f64 {
@@ -118,7 +124,13 @@ impl Run {
                 let frame = (self.started.elapsed().as_millis() / 80) as usize % SPINNER.len();
                 (SPINNER[frame], theme().accent)
             }
-            Some(Outcome::Error(_)) => ("✕", theme().bad),
+            Some(
+                Outcome::Error(_)
+                | Outcome::Open {
+                    verdict: Verdict::Assertion,
+                    ..
+                },
+            ) => ("✕", theme().bad),
             Some(_) => ("✓", theme().ok),
         }
     }
@@ -170,8 +182,15 @@ pub fn draw(f: &mut Frame, run: &Run) {
     }
     if !result.is_empty() {
         let color = match &run.outcome {
-            Some(Outcome::Open { failed: 1.., .. } | Outcome::Error(_)) => theme().bad,
-            _ => theme().panel,
+            Some(
+                Outcome::Open {
+                    verdict: Verdict::Passed,
+                    ..
+                }
+                | Outcome::Nothing(_),
+            )
+            | None => theme().panel,
+            Some(Outcome::Open { .. } | Outcome::Error(_)) => theme().bad,
         };
         let block = panel("RESULT", false).border_style(Style::new().fg(color));
         let inner = block.inner(rows[3]);
@@ -255,15 +274,19 @@ fn result_lines(run: &Run) -> Vec<Line<'static>> {
     match &run.outcome {
         None => Vec::new(),
         Some(Outcome::Open {
-            cluster, keys, failed, ..
+            cluster, keys, verdict, ..
         }) => vec![
-            match failed {
-                0 => Line::styled(
+            match verdict {
+                Verdict::Passed => Line::styled(
                     format!("✓ {} transaction(s), none failed", keys.len()),
                     Style::new().fg(theme().ok).bold(),
                 ),
-                _ => Line::styled(
-                    format!("✕ {failed} failed transaction(s) on {cluster}"),
+                Verdict::Failed(count) => Line::styled(
+                    format!("✕ {count} failed transaction(s) on {cluster}"),
+                    Style::new().fg(theme().bad).bold(),
+                ),
+                Verdict::Assertion => Line::styled(
+                    "✕ the suite failed, but every transaction passed: see its output above",
                     Style::new().fg(theme().bad).bold(),
                 ),
             },

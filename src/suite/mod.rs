@@ -90,7 +90,8 @@ static SUITE: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Combined stdout+stderr: frameworks split program logs across both. Each line
 /// also goes to `on_line` as it arrives, interleaved in the order it was read.
-pub fn run(root: &Path, command: &[String], on_line: &(dyn Fn(&str) + Sync)) -> std::io::Result<String> {
+/// Also whether the suite passed.
+pub fn run(root: &Path, command: &[String], on_line: &(dyn Fn(&str) + Sync)) -> std::io::Result<(String, bool)> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .current_dir(root)
@@ -122,10 +123,11 @@ pub fn run(root: &Path, command: &[String], on_line: &(dyn Fn(&str) + Sync)) -> 
         let err = scope.spawn(|| drain(stderr, on_line));
         (drain(stdout, on_line), err.join().unwrap_or_default())
     });
-    if let Some(mut child) = SUITE.lock().expect("suite lock").take() {
-        child.wait()?;
-    }
-    Ok(format!("{out}{err}"))
+    let passed = match SUITE.lock().expect("suite lock").take() {
+        Some(mut child) => child.wait()?.success(),
+        None => false, // aborted
+    };
+    Ok((format!("{out}{err}"), passed))
 }
 
 /// Kills the suite if it is still running.
@@ -605,6 +607,25 @@ impl From<&Case> for Test {
             value: transaction_json(case),
             replay: None,
         }
+    }
+}
+
+/// What a finished suite leaves to show.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Verdict {
+    Passed,
+    /// This many transactions failed.
+    Failed(usize),
+    /// The suite failed though every transaction passed: an assertion, which
+    /// only its output explains.
+    Assertion,
+}
+
+pub fn verdict(tests: &[Test], passed: bool) -> Verdict {
+    match tests.iter().filter(|test| test.failed()).count() {
+        0 if passed => Verdict::Passed,
+        0 => Verdict::Assertion,
+        failed => Verdict::Failed(failed),
     }
 }
 
