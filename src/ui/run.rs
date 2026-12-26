@@ -273,27 +273,24 @@ fn output(f: &mut Frame, area: Rect, run: &Run) {
 fn result_lines(run: &Run) -> Vec<Line<'static>> {
     match &run.outcome {
         None => Vec::new(),
-        Some(Outcome::Open { cluster, verdict, .. }) => vec![
-            match verdict {
-                Verdict::Passed(count) => Line::styled(
-                    format!("✓ {count} transaction(s), none failed"),
-                    Style::new().fg(theme().ok).bold(),
+        Some(Outcome::Open { cluster, verdict, .. }) => {
+            let (text, color) = match verdict {
+                Verdict::Passed(count) => (format!("✓ {count} transaction(s), none failed"), theme().ok),
+                Verdict::Failed(count) => (format!("✕ {count} failed transaction(s) on {cluster}"), theme().bad),
+                Verdict::Assertion => (
+                    "✕ the suite failed, but every transaction passed: see its output above".to_string(),
+                    theme().bad,
                 ),
-                Verdict::Failed(count) => Line::styled(
-                    format!("✕ {count} failed transaction(s) on {cluster}"),
-                    Style::new().fg(theme().bad).bold(),
-                ),
-                Verdict::Assertion => Line::styled(
-                    "✕ the suite failed, but every transaction passed: see its output above",
-                    Style::new().fg(theme().bad).bold(),
-                ),
-            },
-            Line::from(vec![
-                Span::styled("press ", muted()),
-                Span::styled("Enter", Style::new().fg(theme().accent).bold()),
-                Span::styled(" to open the latest in panic", muted()),
-            ]),
-        ],
+            };
+            vec![
+                Line::styled(text, Style::new().fg(color).bold()),
+                Line::from(vec![
+                    Span::styled("press ", muted()),
+                    Span::styled("Enter", Style::new().fg(theme().accent).bold()),
+                    Span::styled(" to open the latest in panic", muted()),
+                ]),
+            ]
+        }
         Some(Outcome::Nothing(text)) => text
             .iter()
             .enumerate()

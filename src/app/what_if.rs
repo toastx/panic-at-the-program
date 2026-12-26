@@ -571,9 +571,7 @@ impl Lab {
         };
         let after = read(&svm);
         let lamports = |accounts: &[Option<Account>]| -> Vec<u64> {
-            let each = accounts.iter().map(Option::as_ref);
-            each.map(|account| account.map_or(0, |account| account.lamports))
-                .collect()
+            accounts.iter().map(|a| a.as_ref().map_or(0, |a| a.lamports)).collect()
         };
         let inner: Vec<Value> = meta
             .inner_instructions
@@ -1084,19 +1082,5 @@ pub(crate) mod tests {
         assert_eq!(moved(""), [vec![fee.clone()], tokens.to_vec()].concat());
         assert_eq!(moved("#1.data.amount = 1"), [fee], "a failure still pays");
         assert!(moved("#0.lamports = 1").is_empty(), "unless it could not");
-    }
-
-    /// `cargo test --release what_if -- --ignored --nocapture`
-    #[test]
-    #[ignore = "a measurement"]
-    fn time_a_sweep() {
-        let start = std::time::Instant::now();
-        let lab = lab();
-        let loaded = start.elapsed();
-        let start = std::time::Instant::now();
-        for _ in 0..30 {
-            lab.attempt("#1.address = copy".to_string()).unwrap();
-        }
-        println!("load {loaded:?}, 30 cases {:?}", start.elapsed());
     }
 }
