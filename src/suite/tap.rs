@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
+use crate::app::solana;
+use crate::app::what_if::{self, Accounts, Replay};
+
 #[derive(Debug, Default, Clone)]
 pub struct Capture {
     /// The execution error, when simulation got as far as executing.
@@ -25,9 +28,30 @@ pub struct Capture {
     pub transaction: Option<(String, String)>,
 }
 
+/// A transaction the suite sent, and the accounts it was about to run against.
+#[derive(Clone)]
+pub enum Sent {
+    /// The validator took it. Whether it then failed is for the chain to say.
+    Landed {
+        signature: String,
+        replay: Option<Replay>,
+    },
+    Refused {
+        capture: Capture,
+        replay: Option<Replay>,
+    },
+}
+
+#[derive(Default, Clone)]
+pub struct Record {
+    /// Oldest first.
+    pub sent: Vec<Sent>,
+    pub programs: Accounts,
+}
+
 pub struct Tap {
     port: u16,
-    captures: Arc<Mutex<Vec<Capture>>>,
+    record: Arc<Mutex<Record>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -35,14 +59,16 @@ pub struct Tap {
 /// because web3.js derives the latter from the former.
 const BASE: u16 = 18899;
 
+const UPGRADEABLE_LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+
 impl Tap {
     pub fn start(upstream_http: &str, upstream_ws: &str) -> std::io::Result<Self> {
         let (http, ws, port) = bind_pair()?;
-        let captures: Arc<Mutex<Vec<Capture>>> = Arc::default();
+        let record: Arc<Mutex<Record>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
 
         let upstream = upstream_http.to_string();
-        let (recorded, stopped) = (Arc::clone(&captures), Arc::clone(&stop));
+        let (recorded, stopped) = (Arc::clone(&record), Arc::clone(&stop));
         std::thread::spawn(move || {
             for stream in http.incoming() {
                 if stopped.load(Ordering::Relaxed) {
@@ -69,7 +95,7 @@ impl Tap {
             }
         });
 
-        Ok(Tap { port, captures, stop })
+        Ok(Tap { port, record, stop })
     }
 
     /// The url to point the suite at.
@@ -77,9 +103,9 @@ impl Tap {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// Every failed call seen so far, oldest first.
-    pub fn failures(&self) -> Vec<Capture> {
-        self.captures.lock().expect("captures").clone()
+    /// Everything seen so far.
+    pub fn record(&self) -> Record {
+        self.record.lock().expect("record").clone()
     }
 }
 
@@ -128,7 +154,7 @@ fn relay(client: TcpStream, server: TcpStream) {
 /// Reads one request, forwards it, writes the reply back. One request per
 /// connection, closed explicitly so a keep-alive client does not wait on a
 /// socket we are finished with.
-fn serve(stream: TcpStream, upstream: &str, recorded: &Mutex<Vec<Capture>>) {
+fn serve(stream: TcpStream, upstream: &str, recorded: &Mutex<Record>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(stream) => stream,
         Err(_) => return,
@@ -141,13 +167,16 @@ fn serve(stream: TcpStream, upstream: &str, recorded: &Mutex<Vec<Capture>>) {
         return;
     }
 
+    // Before forwarding: running the transaction changes the very accounts a
+    // what-if has to start from.
+    let replay = snapshot(upstream, &body, recorded);
     let (status, reply) = forward(upstream, &body);
     // Record before replying: once the caller has its answer it may ask for
-    // `failures()` straight away, and parsing is cheap next to the round trip.
+    // `record()` straight away, and parsing is cheap next to the round trip.
     if method_line.starts_with("POST")
-        && let Some(capture) = capture(&body, &reply)
+        && let Some(sent) = sent(&body, &reply, replay)
     {
-        recorded.lock().expect("captures").push(capture);
+        recorded.lock().expect("record").sent.push(sent);
     }
     let mut stream = stream;
     let head = format!(
@@ -204,6 +233,94 @@ fn forward(upstream: &str, body: &[u8]) -> (u16, Vec<u8>) {
     }
 }
 
+fn sent(request: &[u8], reply: &[u8], replay: Option<Replay>) -> Option<Sent> {
+    if let Some(capture) = capture(request, reply) {
+        return Some(Sent::Refused { capture, replay });
+    }
+    if is_deploy(&decode(&transaction(&serde_json::from_slice(request).ok()?)?)?) {
+        return None;
+    }
+    let reply: Value = serde_json::from_slice(reply).ok()?;
+    Some(Sent::Landed {
+        // Only `sendTransaction` answers with a bare signature.
+        signature: reply["result"].as_str()?.to_string(),
+        replay,
+    })
+}
+
+/// `anchor test` deploys through the same url, in hundreds of writes.
+fn is_deploy(message: &solana::Message) -> bool {
+    let keys = message.json["accountKeys"].as_array();
+    keys.is_some_and(|keys| keys.iter().any(|key| key == UPGRADEABLE_LOADER))
+}
+
+/// The accounts a transaction is about to run against. None for anything else,
+/// for deploys, and when the message does not name all its accounts.
+fn snapshot(upstream: &str, request: &[u8], recorded: &Mutex<Record>) -> Option<Replay> {
+    let request: Value = serde_json::from_slice(request).ok()?;
+    let message = decode(&transaction(&request)?)?;
+    let keys = message.json["accountKeys"].as_array()?;
+    let mut keys: Vec<String> = keys.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    if !message.accounts_complete || is_deploy(&message) {
+        return None;
+    }
+    keys.push(what_if::CLOCK.to_string());
+    // Programs are large and do not change under a running suite.
+    let known: Vec<String> = recorded
+        .lock()
+        .expect("record")
+        .programs
+        .keys()
+        .map(ToString::to_string)
+        .collect();
+    keys.retain(|key| !known.contains(key));
+
+    // Processed: the transaction before this one may not be confirmed yet.
+    let fetch = |keys: &[String]| -> Option<Accounts> {
+        let values = solana::accounts_info_sparse(upstream, keys, "processed").ok()?;
+        let found = keys.iter().zip(&values);
+        Some(
+            found
+                .filter_map(|(key, value)| Some((key.parse().ok()?, what_if::account(value.as_ref()?)?)))
+                .collect(),
+        )
+    };
+    let (programs, accounts): (Accounts, Accounts) = fetch(&keys)?.into_iter().partition(|(_, a)| a.executable);
+    // An upgradeable program is a pointer, after a 4-byte tag, to its code.
+    let code: Vec<String> = programs
+        .values()
+        .filter(|program| program.owner.to_string() == UPGRADEABLE_LOADER)
+        .filter_map(|program| Some(solana::bs58_encode(program.data.get(4..36)?)))
+        .collect();
+    let code = if code.is_empty() {
+        Accounts::new()
+    } else {
+        fetch(&code)?
+    };
+    recorded
+        .lock()
+        .expect("record")
+        .programs
+        .extend(programs.into_iter().chain(code));
+    Replay::new(&message.json, accounts)
+}
+
+/// The serialized transaction in a request, and how it is encoded.
+fn transaction(request: &Value) -> Option<(String, String)> {
+    if !matches!(request["method"].as_str()?, "sendTransaction" | "simulateTransaction") {
+        return None;
+    }
+    let encoding = request["params"][1]["encoding"].as_str().unwrap_or("base58"); // the rpc's own default
+    Some((request["params"][0].as_str()?.to_string(), encoding.to_string()))
+}
+
+pub fn decode((transaction, encoding): &(String, String)) -> Option<solana::Message> {
+    solana::decode_message(&match encoding.as_str() {
+        "base64" => solana::base64_decode(transaction),
+        _ => solana::bs58_decode(transaction),
+    })
+}
+
 /// Pulls the evidence out of one request/response pair. `None` for calls we do
 /// not care about and for calls that did not fail.
 pub fn capture(request: &[u8], response: &[u8]) -> Option<Capture> {
@@ -215,13 +332,7 @@ pub fn capture(request: &[u8], response: &[u8]) -> Option<Capture> {
     }
 
     let mut capture = Capture {
-        transaction: request["params"][0].as_str().map(|tx| {
-            let encoding = request["params"][1]["encoding"]
-                .as_str()
-                .unwrap_or("base58") // the rpc's own default
-                .to_string();
-            (tx.to_string(), encoding)
-        }),
+        transaction: transaction(&request),
         ..Capture::default()
     };
 
@@ -286,6 +397,10 @@ pub(crate) const BARE_REQUEST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"sendT
 mod tests {
     use std::io::{Read, Write};
 
+    use serde_json::{Value, json};
+
+    use crate::app::solana;
+
     #[test]
     fn both_rpc_envelopes_yield_the_same_evidence() {
         let send =
@@ -326,46 +441,84 @@ mod tests {
         assert!(super::capture(other.as_bytes(), super::SIG_VERIFY.as_bytes()).is_none());
     }
 
-    #[test]
-    fn the_tap_forwards_and_records() {
-        // a stand-in validator that answers every post with one preflight failure
+    /// A stand-in validator: accounts for a snapshot, `reply` for a send. Also
+    /// returns the methods it was asked for, in order.
+    fn validator(reply: &'static str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = upstream.local_addr().expect("addr").port();
+        let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log = std::sync::Arc::clone(&asked);
         std::thread::spawn(move || {
-            for stream in upstream.incoming().take(1) {
+            for stream in upstream.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 // Drain the request before replying: closing a socket with
                 // unread bytes still in it resets the connection.
                 let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
-                let (_, length) = super::read_head(&mut reader).expect("head");
+                let Some((_, length)) = super::read_head(&mut reader) else {
+                    continue;
+                };
                 let mut body = vec![0u8; length];
                 let _ = reader.read_exact(&mut body);
+                let request: Value = serde_json::from_slice(&body).expect("json");
+                let method = request["method"].as_str().unwrap_or_default().to_string();
+                let accounts = request["params"][0].as_array().map_or(0, Vec::len);
+                let wallet =
+                    json!({"lamports": 7, "owner": solana::SYSTEM, "executable": false, "data": ["", "base64"]});
+                let reply = match method.as_str() {
+                    "getMultipleAccounts" => json!({"result": {"value": vec![wallet; accounts]}}).to_string(),
+                    _ => reply.to_string(),
+                };
+                log.lock().expect("log").push(method);
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    super::SEND_ZERO_AMOUNT.len()
+                    reply.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(super::SEND_ZERO_AMOUNT.as_bytes());
+                let _ = stream.write_all(reply.as_bytes());
                 let _ = stream.flush();
             }
         });
+        (port, asked)
+    }
 
-        let tap = super::Tap::start(&format!("http://127.0.0.1:{port}"), &format!("127.0.0.1:{port}")).expect("tap");
+    fn send(tap: &super::Tap) -> Value {
         let mut response = ureq::post(tap.url())
             .header("Content-Type", "application/json")
             .send(super::SEND_REQUEST)
             .expect("forwarded");
         let status = response.status().as_u16();
         let text = response.body_mut().read_to_string().expect("body");
-        let reply: serde_json::Value =
-            serde_json::from_str(&text).unwrap_or_else(|err| panic!("status {status}, body {text:?}: {err}"));
+        serde_json::from_str(&text).unwrap_or_else(|err| panic!("status {status}, body {text:?}: {err}"))
+    }
 
+    #[test]
+    fn the_tap_forwards_and_records() {
+        let (port, asked) = validator(super::SEND_ZERO_AMOUNT);
+        let tap = super::Tap::start(&format!("http://127.0.0.1:{port}"), &format!("127.0.0.1:{port}")).expect("tap");
         assert_eq!(
-            reply["error"]["data"]["unitsConsumed"], 4340,
+            send(&tap)["error"]["data"]["unitsConsumed"],
+            4340,
             "the reply reaches the caller unchanged"
         );
-        let failures = tap.failures();
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].cu, Some(4340));
+        match tap.record().sent.as_slice() {
+            [super::Sent::Refused { capture, replay }] => {
+                assert_eq!(capture.cu, Some(4340));
+                assert!(replay.is_some(), "with the accounts it ran against");
+            }
+            other => panic!("{} recorded", other.len()),
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["getMultipleAccounts", "sendTransaction"],
+            "the accounts are read before the transaction can change them"
+        );
+    }
+
+    #[test]
+    fn a_transaction_that_landed_is_recorded_too() {
+        let (port, _) = validator(r#"{"jsonrpc":"2.0","result":"3Zx1","id":1}"#);
+        let tap = super::Tap::start(&format!("http://127.0.0.1:{port}"), &format!("127.0.0.1:{port}")).expect("tap");
+        send(&tap);
+        assert!(matches!(tap.record().sent.as_slice(), [super::Sent::Landed { signature, .. }] if signature == "3Zx1"));
     }
 }

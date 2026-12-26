@@ -1,7 +1,7 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
 
-use super::state::{App, Click, Mode, Screen};
+use super::state::{App, Click, Mode, Screen, WhatIfRow};
 use super::widgets::*;
 use crate::app::diagnose::{Confidence, Failure, Tier};
 use crate::app::solana::{Status, Tx};
@@ -37,6 +37,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::StateDiff => state_diff(f, body, app),
         Screen::Logs => logs(f, body, app),
         Screen::Raw => raw(f, body, app),
+        Screen::WhatIf => what_if(f, body, app),
         Screen::Info => account_info(f, body, app),
         Screen::Data => account_data(f, body, app),
     }
@@ -123,6 +124,12 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
             Span::raw(input.clone()),
             Span::styled("▏", Style::new().fg(theme().accent)),
         ]),
+        Mode::Edit(text) => Line::from(vec![
+            Span::styled(" edit › ", Style::new().fg(theme().accent).bold()),
+            Span::raw(text.clone()),
+            Span::styled("▏", Style::new().fg(theme().accent)),
+            Span::styled(format!("  {}", app.message), Style::new().fg(theme().bad)),
+        ]),
         _ if !app.message.is_empty() => Line::styled(format!(" {}", app.message), Style::new().fg(theme().bad)),
         _ if !app.search.is_empty() => Line::from(vec![
             Span::styled(" filter ", Style::new().fg(theme().accent).bold()),
@@ -132,7 +139,20 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
                 muted(),
             ),
         ]),
+        _ if app.screen == Screen::WhatIf && !app.focus_nav => Line::from(vec![
+            Span::styled(" Enter", Style::new().fg(theme().accent)),
+            Span::styled(" open result  ", muted()),
+            Span::styled("e", Style::new().fg(theme().accent)),
+            Span::styled(" edit  ", muted()),
+            Span::styled("Esc", Style::new().fg(theme().accent)),
+            Span::styled(" back", muted()),
+        ]),
         _ => Line::from(vec![
+            Span::styled(
+                if app.can_what_if() { " w" } else { "" },
+                Style::new().fg(theme().accent),
+            ),
+            Span::styled(if app.can_what_if() { " what if " } else { "" }, muted()),
             Span::styled(" ↑↓", Style::new().fg(theme().accent)),
             Span::styled(" navigate  ", muted()),
             Span::styled("←→", Style::new().fg(theme().accent)),
@@ -1168,6 +1188,70 @@ fn accounts(f: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
+fn what_if(f: &mut Frame, area: Rect, app: &mut App) {
+    let Some(what_if) = &app.what_if else { return };
+    let title = format!("WHAT IF · {}", what_if.key);
+    let block = panel(&title, !app.focus_nav);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let succeed = what_if.sweep.iter().filter(|trial| trial.rejected.is_none()).count();
+    let (glyph, unchanged, verb) = match &what_if.unchanged {
+        None => ("✓", "passes", "still succeed"),
+        Some(why) => ("✕", why.as_str(), "make it succeed"),
+    };
+    let mut header = vec![
+        Line::styled(format!(" unchanged: {glyph} {unchanged}"), muted()),
+        Line::styled(
+            format!(" {succeed} of {} edge cases {verb}", what_if.sweep.len()),
+            Style::new().fg(theme().strong).bold(),
+        ),
+        Line::raw(""),
+    ];
+    if !what_if.faithful {
+        let warning = " this replay ends differently from the test, so read these with care";
+        header.insert(1, Line::styled(warning, Style::new().fg(theme().bad)));
+    }
+
+    let rows = what_if.rows();
+    let texts = rows.iter().map(|row| match row {
+        WhatIfRow::Trial(trial) => trial.text.chars().count(),
+        WhatIfRow::Rejected(_) => 0,
+    });
+    let width = texts.max().unwrap_or(0).min(inner.width as usize / 2);
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|row| match row {
+            WhatIfRow::Trial(trial) => {
+                let (outcome, color) = match &trial.rejected {
+                    None => ("succeeds".to_string(), theme().accent),
+                    Some(why) => (format!("✕ {why}"), theme().muted),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw(format!(" {:<width$}   ", trial.text)),
+                    Span::styled(outcome, Style::new().fg(color)),
+                ]))
+            }
+            WhatIfRow::Rejected(count) => {
+                let arrow = if what_if.show_rejected { "▾" } else { "▸" };
+                ListItem::new(Line::styled(format!(" {arrow} {count} rejected"), muted()))
+            }
+        })
+        .collect();
+
+    let areas = Layout::vertical([Constraint::Length(header.len() as u16), Constraint::Min(1)]).split(inner);
+    f.render_widget(Paragraph::new(header), areas[0]);
+    let count = items.len();
+    let mut state = app.list;
+    state.select(Some(app.selected_row()));
+    f.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().bg(theme().select)),
+        areas[1],
+        &mut state,
+    );
+    clickable_rows(app, areas[1], count);
+}
+
 fn state_diff(f: &mut Frame, area: Rect, app: &mut App) {
     let Some((tx, inner)) = require_tx(f, area, app, "STATE DIFF — BALANCE CHANGES") else {
         return;
@@ -1472,7 +1556,7 @@ fn account_data(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn help(f: &mut Frame, area: Rect) {
-    let popup = centered(area, 54, 17);
+    let popup = centered(area, 54, 18);
     f.render_widget(Clear, popup);
     let block = panel("HELP", true);
     let inner = block.inner(popup);
@@ -1491,6 +1575,7 @@ fn help(f: &mut Frame, area: Rect) {
         ("r", "refetch, bypassing cache"),
         ("t", "cycle theme: dark · light · mono"),
         ("a", "AI export: copy, or open in your agent"),
+        ("w", "what if: rerun a test with edited inputs"),
         ("g / G", "jump to top / bottom"),
         ("? / Esc", "toggle help / cancel"),
         ("q", "quit"),

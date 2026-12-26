@@ -154,7 +154,8 @@ pub fn short(key: &str) -> String {
     if let Some(label) = crate::workspace::value("accounts", key) {
         return label;
     }
-    if key.len() > 12 {
+    // An address, not the name of a test or of a what-if.
+    if key.len() > 12 && !key.contains(' ') {
         format!("{}…{}", &key[..4], &key[key.len() - 4..])
     } else {
         key.to_string()

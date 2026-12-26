@@ -5,6 +5,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
 
 use crate::app::solana::{self, AccountInfo, Entry, Kind, Tx};
+use crate::app::what_if::{Lab, Recording, Trial, reason};
 
 const ANIM_SECS: f64 = 0.45;
 
@@ -55,6 +56,7 @@ pub enum Screen {
     Info,
     Data,
     Raw,
+    WhatIf,
 }
 
 impl Screen {
@@ -81,6 +83,7 @@ impl Screen {
             Screen::Info => "Info",
             Screen::Data => "Data",
             Screen::Raw => "Raw",
+            Screen::WhatIf => "What if",
         }
     }
 
@@ -108,6 +111,45 @@ pub enum Mode {
     AiSetup,
     /// Copy the diagnosis, or open it in the agent.
     Ai,
+    /// Typing a what-if edit.
+    Edit(String),
+}
+
+/// The what-if screen: a recorded transaction and the edits tried on it.
+pub struct WhatIf {
+    /// The transaction's own key.
+    pub key: String,
+    lab: Lab,
+    /// Why it fails with nothing edited. None: it passes.
+    pub unchanged: Option<String>,
+    /// Whether the unedited replay ends the way the test did.
+    pub faithful: bool,
+    /// Typed edits, newest first.
+    pub typed: Vec<Trial>,
+    pub sweep: Vec<Trial>,
+    pub show_rejected: bool,
+    /// The row to come back to from a result.
+    selected: usize,
+}
+
+pub enum WhatIfRow<'a> {
+    Trial(&'a Trial),
+    /// The fold over this many rejected cases.
+    Rejected(usize),
+}
+
+impl WhatIf {
+    /// Typed edits, what succeeds, then the rest folded away.
+    pub fn rows(&self) -> Vec<WhatIfRow<'_>> {
+        let (rejected, succeeded): (Vec<_>, Vec<_>) = self.sweep.iter().partition(|trial| trial.rejected.is_some());
+        let count = rejected.len();
+        let shown = if self.show_rejected { rejected } else { Vec::new() };
+        let listed = self.typed.iter().chain(succeeded).map(WhatIfRow::Trial);
+        listed
+            .chain((count > 0).then_some(WhatIfRow::Rejected(count)))
+            .chain(shown.into_iter().map(WhatIfRow::Trial))
+            .collect()
+    }
 }
 
 pub struct Location {
@@ -136,6 +178,9 @@ pub struct App {
     pub scroll: usize,
     pub quit: bool,
     pub account: Option<AccountInfo>,
+    /// What the test run recorded, for what-if.
+    pub recording: Recording,
+    pub what_if: Option<WhatIf>,
     pub cluster_button: Rect,
     pub cluster_menu: bool,
     pub cluster_index: usize,
@@ -168,6 +213,8 @@ impl App {
             scroll: 0,
             quit: false,
             account: None,
+            recording: Recording::default(),
+            what_if: None,
             cluster_button: Rect::new(0, 0, 0, 0),
             cluster_menu: false,
             cluster_index: 0,
@@ -238,6 +285,10 @@ impl App {
     }
 
     fn load_transaction(&mut self, signature: &str) {
+        // The accounts as this transaction found them, not as they are now.
+        if let Some(replay) = self.recording.replays.get(signature) {
+            replay.remember(&self.cluster);
+        }
         match solana::fetch(&self.cluster, signature) {
             Ok(value) => {
                 let mut tx = solana::parse(signature, &self.cluster, &value);
@@ -269,6 +320,104 @@ impl App {
                 self.message.clear();
             }
             Err(err) => self.message = format!("{pubkey}: {err}"),
+        }
+    }
+
+    /// Whether `w` has something to open for what is loaded.
+    pub fn can_what_if(&self) -> bool {
+        let Some(key) = self.loaded_key().filter(|_| self.kind == Kind::Tx) else {
+            return false;
+        };
+        self.recording.replays.contains_key(&key)
+    }
+
+    pub fn open_what_if(&mut self) {
+        if !self.can_what_if() {
+            self.message = "what if needs a transaction from this session's `panic test`, sent to a validator and \
+                            without address lookup tables"
+                .to_string();
+            return;
+        }
+        let Some(tx) = self.tx() else { return };
+        let key = tx.signature.clone();
+        if self.what_if.as_ref().is_none_or(|what_if| what_if.key != key) {
+            let replay = &self.recording.replays[&key];
+            let opened = Lab::new(&self.cluster, replay, &self.recording.programs).and_then(|lab| {
+                let unchanged = lab.attempt(String::new())?;
+                let refused = |text: &String, err| Trial {
+                    text: text.clone(),
+                    rejected: Some(err),
+                };
+                let sweep = lab.sweep().into_iter();
+                let sweep = sweep.map(|text| lab.attempt(text.clone()).unwrap_or_else(|err| refused(&text, err)));
+                Ok(WhatIf {
+                    sweep: sweep.collect(),
+                    faithful: unchanged.rejected.as_deref().unwrap_or_default() == reason(tx),
+                    unchanged: unchanged.rejected,
+                    key,
+                    lab,
+                    typed: Vec::new(),
+                    show_rejected: false,
+                    selected: 0,
+                })
+            });
+            // Every case left its own accounts behind.
+            replay.remember(&self.cluster);
+            match opened {
+                Ok(what_if) => self.what_if = Some(what_if),
+                Err(err) => {
+                    self.message = format!("what if: {err}");
+                    return;
+                }
+            }
+        }
+        self.focus_nav = false;
+        self.goto(Screen::WhatIf);
+    }
+
+    /// The selected edit's text, to start typing from.
+    pub fn selected_edit(&self) -> String {
+        let rows = self.what_if.as_ref().map(WhatIf::rows).unwrap_or_default();
+        match rows.get(self.selected_row()) {
+            Some(WhatIfRow::Trial(trial)) => trial.text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Tries a typed edit. One that makes no sense stays in the prompt.
+    pub fn try_edit(&mut self, text: String) {
+        let Some(what_if) = &mut self.what_if else { return };
+        match what_if.lab.attempt(text) {
+            Ok(trial) => {
+                what_if.typed.retain(|seen| seen.text != trial.text);
+                what_if.typed.insert(0, trial);
+                self.mode = Mode::Normal;
+                self.message.clear();
+                self.list.select(Some(0));
+            }
+            Err(err) => self.message = err,
+        }
+    }
+
+    /// Opens the selected result as a transaction, or unfolds the rejected ones.
+    pub fn open_trial(&mut self) {
+        let selected = self.selected_row();
+        let Some(what_if) = &mut self.what_if else { return };
+        what_if.selected = selected;
+        let text = match what_if.rows().get(selected) {
+            Some(WhatIfRow::Trial(trial)) => trial.text.clone(),
+            Some(WhatIfRow::Rejected(_)) => {
+                what_if.show_rejected = !what_if.show_rejected;
+                return;
+            }
+            None => return,
+        };
+        match what_if.lab.open(&text) {
+            Ok(result) => {
+                self.push_location(&result.signature);
+                self.load_transaction(&result.signature);
+            }
+            Err(err) => self.message = err,
         }
     }
 
@@ -541,6 +690,7 @@ impl App {
                 .failed_node
                 .and_then(|failed| self.visible_nodes().iter().position(|&i| i == failed))
                 .unwrap_or(0),
+            (Screen::WhatIf, _) => self.what_if.as_ref().map_or(0, |what_if| what_if.selected),
             _ => 0,
         }
     }
@@ -666,6 +816,7 @@ impl App {
             Screen::Accounts => self.account_rows().len(),
             Screen::StateDiff => self.balance_rows().len(),
             Screen::Logs => self.log_rows().len(),
+            Screen::WhatIf => self.what_if.as_ref().map_or(0, |what_if| what_if.rows().len()),
             Screen::Raw | Screen::Data => 0,
         }
     }

@@ -17,6 +17,7 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_ra
 use ratatui::prelude::*;
 
 use app::solana;
+use app::what_if::Recording;
 use suite::tap as rpc_tap;
 use ui::run::{Outcome, Run};
 use ui::state::{App, Mode, Screen, clusters};
@@ -189,8 +190,8 @@ fn test_screen(
                 }
             }
         }
-        if !verbose && let Some(Outcome::Open { cluster, keys }) = &run.outcome {
-            return Ok(Ok(open_failure(cluster, keys)));
+        if !verbose && let Some(app) = open_latest(&mut run) {
+            return Ok(Ok(app));
         }
 
         term.draw(|f| ui::run::draw(f, &run))?;
@@ -214,8 +215,8 @@ fn test_screen(
             KeyCode::Char('q') | KeyCode::Esc => break,
             _ if ctrl_c => break,
             KeyCode::Enter => {
-                if let Some(Outcome::Open { cluster, keys }) = &run.outcome {
-                    return Ok(Ok(open_failure(cluster, keys)));
+                if let Some(app) = open_latest(&mut run) {
+                    return Ok(Ok(app));
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => run.scroll_by(1),
@@ -237,15 +238,27 @@ fn test_screen(
     }))
 }
 
-fn open_failure(cluster: &str, keys: &[String]) -> App {
+/// The TUI on the run's latest transaction, once there is one.
+fn open_latest(run: &mut Run) -> Option<App> {
+    let outcome = run.outcome.take_if(|outcome| matches!(outcome, Outcome::Open { .. }))?;
+    let Outcome::Open {
+        cluster,
+        keys,
+        recording,
+        ..
+    } = outcome
+    else {
+        return None;
+    };
     let mut app = App::new(cluster.to_string());
+    app.recording = recording;
     if let Some(key) = keys.last() {
         app.open_transaction(key);
     }
-    app
+    Some(app)
 }
 
-/// Runs the project's suite and finds the failed transactions in what it did.
+/// Runs the project's suite and finds the transactions in what it did.
 fn run_suite(
     root: &std::path::Path,
     framework: suite::Framework,
@@ -298,39 +311,40 @@ fn run_suite(
         Err(err) => return Outcome::Error(format!("could not run `{}`: {err}", command[0])),
     };
 
-    send(Progress::Step("looking for failed transactions".to_string()));
-    // Our own validator is still up, so prefer the real transaction over the one
-    // reconstructed from log lines: it carries accounts, balances and state diff.
-    let (cluster, keys) = match have_validator {
-        true => ("localnet", suite::failed_signatures(&output, "localnet")),
-        false => (suite::CLUSTER, Vec::new()),
+    send(Progress::Step("looking for transactions".to_string()));
+    // Best evidence first: what the validator told the suite, then signatures
+    // and program logs the suite printed, then the error text as a last resort.
+    let record = tap.as_ref().map(rpc_tap::Tap::record).unwrap_or_default();
+    let mut recording = Recording {
+        programs: record.programs,
+        ..Recording::default()
     };
-    let (cluster, keys) = if keys.is_empty() {
-        // Best evidence first: what the validator said, then program logs the
-        // suite happened to print, then the error text as a last resort.
-        let mut cases = tap
-            .as_ref()
-            .map(|tap| suite::captured(&tap.failures()))
-            .unwrap_or_default();
-        let mut source = "the rpc tap";
-        if have_validator {
-            // Still up, so the payer's balance is still readable.
-            suite::add_payer_balance(&mut cases, "localnet");
+    let mut tests = suite::recorded(record.sent, "localnet");
+    let mut source = "the rpc tap";
+    if have_validator && !tests.iter().any(suite::Test::failed) {
+        let keys = suite::failed_signatures(&output, "localnet");
+        if !keys.is_empty() {
+            return Outcome::Open {
+                cluster: "localnet",
+                failed: keys.len(),
+                keys,
+                recording,
+            };
         }
-        if cases.is_empty() {
-            cases = suite::cases(&output);
-            source = "program logs in the suite output";
-        }
-        if !cases.is_empty() {
-            note(format!("{} case(s) from {source}", cases.len()));
-        }
-        (suite::CLUSTER, suite::stash(&cases))
-    } else {
-        (cluster, keys)
-    };
-
-    if !keys.is_empty() {
-        return Outcome::Open { cluster, keys };
+    }
+    if tests.is_empty() {
+        tests = suite::cases(&output).iter().map(suite::Test::from).collect();
+        source = "program logs in the suite output";
+    }
+    if !tests.is_empty() {
+        note(format!("{} transaction(s) from {source}", tests.len()));
+        let failed = tests.iter().filter(|test| test.failed()).count();
+        return Outcome::Open {
+            cluster: suite::CLUSTER,
+            keys: suite::stash(tests, &mut recording),
+            failed,
+            recording,
+        };
     }
     // A build that fails never reaches the tests, so there is nothing to
     // diagnose for a reason the generic message would hide.
@@ -347,7 +361,7 @@ fn run_suite(
             text.extend(setup.location.as_ref().map(|location| format!("  at {location}")));
             text
         }
-        None => vec!["no failed transaction in the output — nothing to diagnose".to_string()],
+        None => vec!["no transaction in the output — nothing to open".to_string()],
     })
 }
 
@@ -603,6 +617,23 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
             }
             return;
         }
+        Mode::Edit(text) => {
+            match key.code {
+                KeyCode::Char(c) => text.push(c),
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Esc => app.mode = Mode::Normal,
+                KeyCode::Enter => {
+                    let text = text.trim().to_string();
+                    app.try_edit(text);
+                    return;
+                }
+                _ => {}
+            }
+            app.message.clear();
+            return;
+        }
         Mode::Search => {
             match key.code {
                 KeyCode::Char(c) => app.search.push(c),
@@ -679,6 +710,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
                 }
             }
         }
+        KeyCode::Char('w') => app.open_what_if(),
+        KeyCode::Char('e') if app.screen == Screen::WhatIf => app.mode = Mode::Edit(app.selected_edit()),
         KeyCode::Char('c') => app.toggle_cluster_menu(),
         KeyCode::Char(']') => app.step_cluster(1),
         KeyCode::Char('[') => app.step_cluster(-1),
@@ -726,6 +759,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
             }
             _ => match app.screen {
                 Screen::Execution => app.inspect_invocation(),
+                Screen::WhatIf => app.open_trial(),
                 Screen::Flow => {
                     if let Some(node) = app.selected_transfer_node() {
                         app.node_index = Some(node);
