@@ -97,26 +97,31 @@ fn urlencode(input: &str) -> String {
 
 pub fn fetch_account(cluster: &str, pubkey: &str) -> Result<Value, Box<dyn Error>> {
     let key = format!("account-{pubkey}");
+    let existing = |value: Value| match value.pointer("/result/value").is_none_or(Value::is_null) {
+        true => Err(format!("account not found on {cluster}")),
+        false => Ok(value),
+    };
     if let Some(value) = load(cluster, &key) {
-        return Ok(value);
+        return Ok(existing(value)?);
     }
-    let value = rpc(
+    let value = existing(rpc(
         cluster,
         "getAccountInfo",
         json!([pubkey, {"encoding": "base64", "commitment": "confirmed"}]),
-    )?;
-    if value.pointer("/result/value").is_none_or(Value::is_null) {
-        return Err(format!("account not found on {cluster}").into());
-    }
+    )?)?;
     store(cluster, &key, &value)?;
     Ok(value)
 }
 
-pub fn accounts_info_sparse(cluster: &str, addresses: &[String]) -> Result<Vec<Option<Value>>, Box<dyn Error>> {
+pub fn accounts_info_sparse(
+    cluster: &str,
+    addresses: &[String],
+    commitment: &str,
+) -> Result<Vec<Option<Value>>, Box<dyn Error>> {
     let value = rpc(
         cluster,
         "getMultipleAccounts",
-        json!([addresses, {"encoding": "base64", "commitment": "confirmed"}]),
+        json!([addresses, {"encoding": "base64", "commitment": commitment}]),
     )?;
     Ok(value
         .pointer("/result/value")

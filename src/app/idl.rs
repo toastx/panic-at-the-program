@@ -70,7 +70,7 @@ fn cached(cluster: &str, program: &str) -> Option<Value> {
 
 fn fetch(cluster: &str, program: &str) -> Option<Value> {
     let addresses = candidates(program);
-    let accounts = solana::accounts_info_sparse(cluster, &addresses).ok()?;
+    let accounts = solana::accounts_info_sparse(cluster, &addresses, "confirmed").ok()?;
     let found = accounts
         .iter()
         .flatten()
@@ -90,7 +90,7 @@ fn inflate_account(base64: &str) -> Option<Value> {
     serde_json::from_slice(&json).ok()
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update(part);
@@ -610,12 +610,22 @@ pub struct Decoded {
     pub specs: Vec<AccountSpec>,
 }
 
-pub fn instruction(program: &Program, data: &[u8]) -> Option<Decoded> {
-    let entry = program
+fn instruction_entry<'a>(program: &'a Program, data: &[u8]) -> Option<&'a Instruction> {
+    program
         .instructions
         .iter()
-        .filter(|entry| !entry.discriminator.is_empty())
-        .find(|entry| data.starts_with(&entry.discriminator))?;
+        .find(|entry| !entry.discriminator.is_empty() && data.starts_with(&entry.discriminator))
+}
+
+fn account_entry<'a>(program: &'a Program, data: &[u8]) -> Option<&'a AccountType> {
+    program
+        .accounts
+        .iter()
+        .find(|entry| !entry.discriminator.is_empty() && data.starts_with(&entry.discriminator))
+}
+
+pub fn instruction(program: &Program, data: &[u8]) -> Option<Decoded> {
+    let entry = instruction_entry(program, data)?;
     let mut cursor = entry.discriminator.len();
     Some(Decoded {
         name: entry.name.clone(),
@@ -625,13 +635,41 @@ pub fn instruction(program: &Program, data: &[u8]) -> Option<Decoded> {
 }
 
 pub fn account(program: &Program, data: &[u8]) -> Option<(String, Vec<(String, String)>)> {
-    let entry = program
-        .accounts
-        .iter()
-        .filter(|entry| !entry.discriminator.is_empty())
-        .find(|entry| data.starts_with(&entry.discriminator))?;
+    let entry = account_entry(program, data)?;
     let mut cursor = entry.discriminator.len();
     Some((entry.name.clone(), decode_fields(&entry.fields, data, &mut cursor)))
+}
+
+/// A field and where its bytes start.
+#[derive(Clone)]
+pub struct Slot {
+    pub name: String,
+    pub offset: usize,
+    pub ty: Type,
+}
+
+pub fn argument_slots(program: &Program, data: &[u8]) -> Vec<Slot> {
+    instruction_entry(program, data).map_or_else(Vec::new, |e| slots(&e.args, data, e.discriminator.len()))
+}
+
+pub fn account_slots(program: &Program, data: &[u8]) -> Vec<Slot> {
+    account_entry(program, data).map_or_else(Vec::new, |e| slots(&e.fields, data, e.discriminator.len()))
+}
+
+/// Stops at the first field it cannot size, like `decode_fields`.
+fn slots(fields: &[Field], data: &[u8], mut cursor: usize) -> Vec<Slot> {
+    fields
+        .iter()
+        .map_while(|field| {
+            let offset = cursor;
+            read(&field.ty, data, &mut cursor)?;
+            Some(Slot {
+                name: field.name.clone(),
+                offset,
+                ty: field.ty.clone(),
+            })
+        })
+        .collect()
 }
 
 fn decode_fields(fields: &[Field], data: &[u8], cursor: &mut usize) -> Vec<(String, String)> {
