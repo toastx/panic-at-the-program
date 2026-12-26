@@ -285,15 +285,13 @@ impl App {
     }
 
     fn load_transaction(&mut self, signature: &str) {
-        // The accounts as this transaction found them, not as they are now.
-        if let Some(replay) = self.recording.replays.get(signature) {
-            replay.remember(&self.cluster);
-        }
         match solana::fetch(&self.cluster, signature) {
             Ok(value) => {
-                let mut tx = solana::parse(signature, &self.cluster, &value);
-                crate::app::idl::enrich(&mut tx);
-                self.tx = Some(tx);
+                // As this transaction found them, not as they are now.
+                let recorded = self.recording.accounts(signature);
+                let accounts = recorded.unwrap_or_else(|| value["patp"]["accounts"].clone());
+                solana::show_accounts((self.cluster.clone(), accounts));
+                self.tx = Some(crate::ai::analyze(signature, &self.cluster, &value));
                 self.loaded_at = Instant::now();
                 self.collapsed.clear();
                 self.kind = Kind::Tx;
@@ -309,6 +307,10 @@ impl App {
     }
 
     fn load_account(&mut self, pubkey: &str) {
+        // Opened on its own rather than from a transaction.
+        if self.stack.is_empty() {
+            solana::show_accounts(Default::default());
+        }
         match solana::fetch_account(&self.cluster, pubkey) {
             Ok(value) => {
                 self.account = Some(solana::parse_account(pubkey, &value));
@@ -328,7 +330,7 @@ impl App {
         let Some(key) = self.loaded_key().filter(|_| self.kind == Kind::Tx) else {
             return false;
         };
-        self.recording.replays.contains_key(&key)
+        self.recording.contains(&key)
     }
 
     pub fn open_what_if(&mut self) {
@@ -341,8 +343,7 @@ impl App {
         let Some(tx) = self.tx() else { return };
         let key = tx.signature.clone();
         if self.what_if.as_ref().is_none_or(|what_if| what_if.key != key) {
-            let replay = &self.recording.replays[&key];
-            let opened = Lab::new(&self.cluster, replay, &self.recording.programs).and_then(|lab| {
+            let opened = self.recording.lab(&self.cluster, &key).and_then(|lab| {
                 let unchanged = lab.attempt(String::new())?;
                 let refused = |text: &String, err| Trial {
                     text: text.clone(),
@@ -361,8 +362,6 @@ impl App {
                     selected: 0,
                 })
             });
-            // Every case left its own accounts behind.
-            replay.remember(&self.cluster);
             match opened {
                 Ok(what_if) => self.what_if = Some(what_if),
                 Err(err) => {
@@ -386,6 +385,10 @@ impl App {
 
     /// Tries a typed edit. One that makes no sense stays in the prompt.
     pub fn try_edit(&mut self, text: String) {
+        if text.is_empty() {
+            self.mode = Mode::Normal;
+            return;
+        }
         let Some(what_if) = &mut self.what_if else { return };
         match what_if.lab.attempt(text) {
             Ok(trial) => {

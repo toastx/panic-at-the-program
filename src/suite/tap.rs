@@ -248,10 +248,13 @@ fn sent(request: &[u8], reply: &[u8], replay: Option<Replay>) -> Option<Sent> {
     })
 }
 
-/// `anchor test` deploys through the same url, in hundreds of writes.
+/// `anchor test` deploys through the same url, in hundreds of writes. Naming
+/// the loader is not deploying: calling it is.
 fn is_deploy(message: &solana::Message) -> bool {
-    let keys = message.json["accountKeys"].as_array();
-    keys.is_some_and(|keys| keys.iter().any(|key| key == UPGRADEABLE_LOADER))
+    let calls = message.json["instructions"].as_array().into_iter().flatten();
+    calls
+        .filter_map(|call| message.json["accountKeys"].get(call["programIdIndex"].as_u64()? as usize))
+        .any(|program| program == UPGRADEABLE_LOADER)
 }
 
 /// The accounts a transaction is about to run against. None for anything else,
@@ -285,18 +288,28 @@ fn snapshot(upstream: &str, request: &[u8], recorded: &Mutex<Record>) -> Option<
                 .collect(),
         )
     };
-    let (programs, accounts): (Accounts, Accounts) = fetch(&keys)?.into_iter().partition(|(_, a)| a.executable);
-    // An upgradeable program is a pointer, after a 4-byte tag, to its code.
-    let code: Vec<String> = programs
+    let (programs, mut accounts): (Accounts, Accounts) = fetch(&keys)?.into_iter().partition(|(_, a)| a.executable);
+    // An upgradeable program is a pointer, after a 4-byte tag, to its code. A
+    // token account starts with its mint, which knows the decimals.
+    let code = programs
         .values()
         .filter(|program| program.owner.to_string() == UPGRADEABLE_LOADER)
-        .filter_map(|program| Some(solana::bs58_encode(program.data.get(4..36)?)))
-        .collect();
-    let code = if code.is_empty() {
+        .filter_map(|program| program.data.get(4..36));
+    let tokens = accounts.values().filter(|account| what_if::is_token(account));
+    let mints = tokens.map(|token| solana::bs58_encode(&token.data[..32]));
+    let mut more: Vec<String> = mints.filter(|mint| !keys.contains(mint)).collect();
+    more.extend(code.map(solana::bs58_encode));
+    more.sort();
+    more.dedup();
+    let more = if more.is_empty() {
         Accounts::new()
     } else {
-        fetch(&code)?
+        fetch(&more)?
     };
+    let (code, mints): (Accounts, Accounts) = more
+        .into_iter()
+        .partition(|(_, account)| account.owner.to_string() == UPGRADEABLE_LOADER);
+    accounts.extend(mints);
     recorded
         .lock()
         .expect("record")
@@ -514,6 +527,19 @@ pub(crate) mod tests {
             ["getMultipleAccounts", "sendTransaction"],
             "the accounts are read before the transaction can change them"
         );
+    }
+
+    #[test]
+    fn only_a_call_to_the_loader_is_a_deploy() {
+        let calling = |program: usize| solana::Message {
+            json: json!({
+                "accountKeys": ["8AHgtTzhTFTnudNrnggxqGNa86HgS7VLR6zoWVtvc1z8", super::UPGRADEABLE_LOADER],
+                "instructions": [{"programIdIndex": program, "accounts": [1], "data": ""}],
+            }),
+            accounts_complete: true,
+        };
+        assert!(super::is_deploy(&calling(1)));
+        assert!(!super::is_deploy(&calling(0)), "it only names the loader");
     }
 
     #[test]

@@ -42,7 +42,7 @@ panic test --verbose           # same, streaming the suite's output; Enter opens
 
 ### From the test suite
 
-`panic test` finds the suite (`Anchor.toml` → `anchor test`, otherwise `cargo test`), runs it, and opens the TUI on its latest failed transaction, or the latest one when everything passed. While it runs, a progress screen shows each step, live pass/fail counts and the latest output line; `q` aborts. With `--verbose` it shows the full suite output (scroll with ↑↓/PgUp/PgDn, `G` to follow) and waits for Enter before opening the failure. If there is nothing to diagnose, the output and the reason stay on screen and are printed when you quit.
+`panic test` finds the suite (`Anchor.toml` → `anchor test`, otherwise `cargo test`), runs it, and opens the TUI on its latest failed transaction, or the latest one when everything passed. When a test fails though every transaction passed, its output stays on screen until you press Enter. While it runs, a progress screen shows each step, live pass/fail counts and the latest output line; `q` aborts. With `--verbose` it shows the full suite output (scroll with ↑↓/PgUp/PgDn, `G` to follow) and waits for Enter before opening the failure. If there is nothing to diagnose, the output and the reason stay on screen and are printed when you quit.
 
 For Anchor it starts `solana-test-validator` itself and runs `anchor test --skip-local-validator`, so the failed transaction is still on the validator afterwards and opens with its accounts, balances and state diff. The validator is killed when you quit. An already-running localnet is reused instead of starting a second one.
 
@@ -64,13 +64,14 @@ panic tries the usual edge cases for you (missing, wrongly owned, unsigned, copi
 | `vault.data.amount = 0` | a field from the IDL, or `amount`, `mint`, `owner` of a token account |
 | `vault.data[73] = 0xff00` | raw bytes, for accounts without an IDL |
 | `vault.owner = other` | or an address |
-| `vault.address = copy` | the same account at another address, or give an address |
-| `vault.signer = false` | also `writable`, `executable` |
-| `args.amount = max` | or a number |
+| `vault.address = copy` | the same account at another address, or give the address of any account the run used |
+| `vault.signer = false` | also `writable` |
+| `token_program.executable = false` | a program account that is no program |
+| `args.amount = max` | or a number; `args.2.amount` when the second instruction repeats a name |
 | `clock = +1y` | also `-30d`, `+2h`, or a unix time; `slot` and `epoch` too |
 | `compute = 5000` | the compute unit limit |
 
-Accounts are named as in the IDL; `#3` is the fourth account of the transaction. It works for transactions sent in this session, without address lookup tables. `cargo test` suites send nothing panic can record.
+Accounts are named as in the IDL; `#3` is the fourth account of the transaction. An edit applies everywhere the transaction uses that account. It works for transactions sent in this session, without address lookup tables. `cargo test` suites send nothing panic can record.
 
 ### Custom RPC endpoints
 

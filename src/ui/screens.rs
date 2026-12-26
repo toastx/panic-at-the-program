@@ -124,12 +124,16 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
             Span::raw(input.clone()),
             Span::styled("▏", Style::new().fg(theme().accent)),
         ]),
-        Mode::Edit(text) => Line::from(vec![
-            Span::styled(" edit › ", Style::new().fg(theme().accent).bold()),
-            Span::raw(text.clone()),
-            Span::styled("▏", Style::new().fg(theme().accent)),
-            Span::styled(format!("  {}", app.message), Style::new().fg(theme().bad)),
-        ]),
+        Mode::Edit(text) => {
+            // The end, where the typing is. The screen above says what is wrong.
+            let room = usize::from(area.width).saturating_sub(" edit › ▏".chars().count());
+            let hidden = text.chars().count().saturating_sub(room);
+            Line::from(vec![
+                Span::styled(" edit › ", Style::new().fg(theme().accent).bold()),
+                Span::raw(text.chars().skip(hidden).collect::<String>()),
+                Span::styled("▏", Style::new().fg(theme().accent)),
+            ])
+        }
         _ if !app.message.is_empty() => Line::styled(format!(" {}", app.message), Style::new().fg(theme().bad)),
         _ if !app.search.is_empty() => Line::from(vec![
             Span::styled(" filter ", Style::new().fg(theme().accent).bold()),
@@ -1206,7 +1210,10 @@ fn what_if(f: &mut Frame, area: Rect, app: &mut App) {
             format!(" {succeed} of {} edge cases {verb}", what_if.sweep.len()),
             Style::new().fg(theme().strong).bold(),
         ),
-        Line::raw(""),
+        match app.mode {
+            Mode::Edit(_) => Line::styled(format!(" {}", app.message), Style::new().fg(theme().bad)),
+            _ => Line::raw(""),
+        },
     ];
     if !what_if.faithful {
         let warning = " this replay ends differently from the test, so read these with care";
@@ -1390,7 +1397,11 @@ fn raw(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
     let text = crate::app::solana::load(&app.cluster, &cache_key)
-        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .and_then(|mut value| {
+            // Ours, not the RPC's.
+            value.as_object_mut()?.remove("patp");
+            serde_json::to_string_pretty(&value).ok()
+        })
         .unwrap_or_else(|| "cache entry unavailable".to_string());
     f.render_widget(
         Paragraph::new(text).style(muted()).scroll((app.scroll as u16, 0)),

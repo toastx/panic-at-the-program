@@ -534,52 +534,42 @@ pub fn cases(output: &str) -> Vec<Case> {
     cases
 }
 
-/// Cases from the recorded RPC conversation: the validator's own account of why
-/// each call failed, which the suite output no longer carries once anchor's
-/// client has turned it into a thrown string.
-pub fn captured(captures: &[tap::Capture]) -> Vec<Case> {
-    let mut cases: Vec<Case> = Vec::new();
-    for capture in captures {
-        let logs = capture.logs.clone();
-        let err = match (&capture.err, &capture.rpc_error) {
-            (Some(err), _) => err.clone(),
-            // No simulation result: the call failed before execution, so the
-            // JSON-RPC message is the whole of what is known.
-            (None, Some(rpc)) => json!(rpc["message"].as_str().unwrap_or("rpc error")),
-            (None, None) => continue,
-        };
-        let name = logs
+/// A recorded failure: the validator's own account of why the call failed,
+/// which the suite output no longer carries once anchor's client has turned it
+/// into a thrown string.
+pub fn captured(capture: &tap::Capture) -> Option<Case> {
+    // No simulation result: the call failed before execution, so the JSON-RPC
+    // message is the whole of what is known.
+    let refused = |rpc: &Value| json!(rpc["message"].as_str().unwrap_or("rpc error"));
+    let err = capture
+        .err
+        .clone()
+        .or_else(|| capture.rpc_error.as_ref().map(refused))?;
+    let logs = capture.logs.clone();
+    let decoded = capture.transaction.as_ref().and_then(tap::decode);
+    let complete = decoded.as_ref().is_none_or(|message| message.accounts_complete);
+    let message = decoded.map(|message| {
+        let mut json = message.json;
+        if !message.accounts_complete {
+            // The indexes may point at addresses the message never carried.
+            json["instructions"] = json!([]);
+        }
+        json
+    });
+    Some(Case {
+        name: logs
             .iter()
             .flatten()
             .find_map(|line| instruction_name(line))
-            .unwrap_or_else(|| format!("failure {}", cases.len() + 1));
-        // Two tests can fail the same instruction, and keys come from the name.
-        let taken = cases.iter().filter(|seen| seen.name.starts_with(&name)).count();
-        let decoded = capture.transaction.as_ref().and_then(tap::decode);
-        let complete = decoded.as_ref().is_none_or(|message| message.accounts_complete);
-        let message = decoded.map(|message| {
-            let mut json = message.json;
-            if !message.accounts_complete {
-                // The indexes may point at addresses the message never carried.
-                json["instructions"] = json!([]);
-            }
-            json
-        });
-        cases.push(Case {
-            name: match taken {
-                0 => name,
-                n => format!("{name} {}", n + 1),
-            },
-            err,
-            logs,
-            cu: capture.cu,
-            message,
-            fee: capture.fee,
-            accounts_complete: complete,
-            payer_live: None,
-        });
-    }
-    cases
+            .unwrap_or_default(),
+        err,
+        logs,
+        cu: capture.cu,
+        message,
+        fee: capture.fee,
+        accounts_complete: complete,
+        payer_live: None,
+    })
 }
 
 fn instruction_name(line: &str) -> Option<String> {
@@ -613,7 +603,8 @@ impl From<&Case> for Test {
 /// What a finished suite leaves to show.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Verdict {
-    Passed,
+    /// This many transactions, all of which passed.
+    Passed(usize),
     /// This many transactions failed.
     Failed(usize),
     /// The suite failed though every transaction passed: an assertion, which
@@ -623,76 +614,54 @@ pub enum Verdict {
 
 pub fn verdict(tests: &[Test], passed: bool) -> Verdict {
     match tests.iter().filter(|test| test.failed()).count() {
-        0 if passed => Verdict::Passed,
+        0 if passed => Verdict::Passed(tests.len()),
         0 => Verdict::Assertion,
         failed => Verdict::Failed(failed),
     }
 }
 
-/// What the tap heard, failures last. A transaction that landed is read back
-/// from the validator, which must still be up.
+/// What the tap heard, in the order it was sent. A transaction that landed is
+/// read back from the validator, which must still be up.
 pub fn recorded(sent: Vec<tap::Sent>, cluster: &str) -> Vec<Test> {
-    let mut tests = Vec::new();
-    let (mut captures, mut replays) = (Vec::new(), Vec::new());
-    for sent in sent {
-        match sent {
-            tap::Sent::Refused { capture, replay } => {
-                captures.push(capture);
-                replays.push(replay);
-            }
-            tap::Sent::Landed { signature, replay } => {
-                let Ok(value) = crate::app::solana::fetch(cluster, &signature) else {
-                    continue;
-                };
-                // Kept with the run instead, under a name that says something.
-                crate::app::solana::evict(cluster, &signature);
-                let logs = value.pointer("/result/meta/logMessages").and_then(Value::as_array);
-                let name = logs
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .find_map(instruction_name);
-                tests.push(Test {
-                    name: name.unwrap_or_else(|| "transaction".to_string()),
-                    value,
-                    replay,
-                });
-            }
+    let test = |sent| match sent {
+        tap::Sent::Refused { capture, replay } => {
+            let mut case = captured(&capture)?;
+            case.payer_live = payer_balance(&case, cluster);
+            Some(Test {
+                replay,
+                ..Test::from(&case)
+            })
         }
-    }
-    let mut cases = captured(&captures);
-    add_payer_balance(&mut cases, cluster);
-    tests.extend(cases.iter().zip(replays).map(|(case, replay)| Test {
-        replay,
-        ..Test::from(case)
-    }));
-    tests.sort_by_key(Test::failed);
-    tests
+        tap::Sent::Landed { signature, replay } => {
+            let value = crate::app::solana::fetch(cluster, &signature).ok()?;
+            // Kept with the run instead, under a name that says something.
+            crate::app::solana::evict(cluster, &signature);
+            let logs = value.pointer("/result/meta/logMessages").and_then(Value::as_array);
+            let mut lines = logs.into_iter().flatten().filter_map(Value::as_str);
+            Some(Test {
+                name: lines
+                    .find_map(instruction_name)
+                    .unwrap_or_else(|| "transaction".to_string()),
+                value,
+                replay,
+            })
+        }
+    };
+    sent.into_iter().filter_map(test).collect()
 }
 
-/// Reads what each case's fee payer holds, while the validator is still up. The
-/// payer is whoever the decoded message says signed — not a wallet we assumed.
-/// The response is also cached under our own cluster, because the validator is
-/// gone by the time anyone clicks that account in the TUI.
-fn add_payer_balance(cases: &mut [Case], cluster: &str) {
-    for case in cases {
-        let Some(key) = case
-            .message
-            .as_ref()
-            .and_then(|message| message["accountKeys"][0].as_str())
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let cached = format!("account-{key}");
-        // That cache never expires, and last run's balance would be a lie.
-        crate::app::solana::evict(cluster, &cached);
-        let Ok(value) = crate::app::solana::fetch_account(cluster, &key) else {
-            continue;
-        };
-        let _ = crate::app::solana::store(CLUSTER, &cached, &value);
-        case.payer_live = Some(crate::app::solana::parse_account(&key, &value).lamports);
-    }
+/// What a case's fee payer holds, while the validator is still up. The payer is
+/// whoever the decoded message says signed, not a wallet we assumed. Also
+/// cached under our own cluster, because the validator is gone by the time
+/// anyone clicks that account in the TUI.
+fn payer_balance(case: &Case, cluster: &str) -> Option<u64> {
+    let key = case.message.as_ref()?["accountKeys"][0].as_str()?;
+    let cached = format!("account-{key}");
+    // That cache never expires, and last run's balance would be a lie.
+    crate::app::solana::evict(cluster, &cached);
+    let value = crate::app::solana::fetch_account(cluster, key).ok()?;
+    let _ = crate::app::solana::store(CLUSTER, &cached, &value);
+    Some(crate::app::solana::parse_account(key, &value).lamports)
 }
 
 fn nearest_name(names: &[(usize, String)], index: usize, nth: usize) -> String {
@@ -731,9 +700,11 @@ pub(crate) fn transaction_json(case: &Case) -> Value {
     value
 }
 
-/// Stores the tests as one more run in the runs file. Returns the key each
-/// opens under, in order, and moves the replays into `recording`.
-pub fn stash(tests: Vec<Test>, recording: &mut Recording) -> Vec<String> {
+/// Stores the tests as one more run in the runs file, and moves the replays
+/// into `recording`. Returns the key of the one to open: the latest failure, or
+/// the latest of all.
+pub fn stash(tests: Vec<Test>, recording: &mut Recording) -> std::io::Result<String> {
+    let latest = tests.iter().rposition(Test::failed).unwrap_or(tests.len() - 1);
     let mut run = serde_json::Map::new();
     let mut named = Vec::new();
     for (index, test) in tests.into_iter().enumerate() {
@@ -745,18 +716,13 @@ pub fn stash(tests: Vec<Test>, recording: &mut Recording) -> Vec<String> {
         run.insert(name.clone(), test.value);
         named.push((name, test.replay));
     }
-    // In test order, not the map's: the caller opens the last one.
-    let Ok(number) = crate::app::solana::store_run(CLUSTER, run) else {
-        return Vec::new();
-    };
-    named
+    let number = crate::app::solana::store_run(CLUSTER, run)?;
+    let open = format!("{number}/{}", named[latest].0);
+    let replays = named
         .into_iter()
-        .map(|(name, replay)| {
-            let key = format!("{number}/{name}");
-            recording.replays.extend(replay.map(|replay| (key.clone(), replay)));
-            key
-        })
-        .collect()
+        .filter_map(|(name, replay)| Some((format!("{number}/{name}"), replay?)));
+    recording.replays.extend(replays);
+    Ok(open)
 }
 
 /// Two transactions with one name: number the later ones rather than lose them,
@@ -773,6 +739,8 @@ fn unique(run: &serde_json::Map<String, Value>, name: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     const MOCHA: &str = r#"
   my program
 Error: AnchorError caused by account: vault. Error Code: ConstraintSeeds. Error Number: 2006.
@@ -803,8 +771,7 @@ Error: AnchorError caused by account: vault. Error Code: ConstraintSeeds. Error 
 
         let rebuild = |request: &str, response: &str| {
             let capture = rpc_tap::capture(request.as_bytes(), response.as_bytes()).expect("captured");
-            let cases = super::captured(std::slice::from_ref(&capture));
-            let case = cases.into_iter().next().expect("one case");
+            let case = super::captured(&capture).expect("one case");
             let tx = crate::app::solana::parse("t", super::CLUSTER, &super::transaction_json(&case));
             (case, tx)
         };
@@ -842,6 +809,33 @@ Error: AnchorError caused by account: vault. Error Code: ConstraintSeeds. Error 
         assert_eq!(tx.cu, 0);
         assert!(tx.accounts.is_empty(), "no transaction was decodable");
         assert!(tx.payer.is_none());
+    }
+
+    #[test]
+    fn the_run_is_recorded_in_the_order_it_was_sent() {
+        let landed = json!({"result": {"meta": {
+            "err": {"InstructionError": [0, {"Custom": 6002}]},
+            "logMessages": ["Program log: Instruction: Second"],
+        }}});
+        crate::app::solana::remember("suite-order", "signature", landed);
+        let refused = super::tap::Capture {
+            err: Some(json!({"InstructionError": [0, {"Custom": 6000}]})),
+            logs: Some(vec!["Program log: Instruction: First".to_string()]),
+            ..Default::default()
+        };
+        let sent = vec![
+            super::tap::Sent::Refused {
+                capture: refused,
+                replay: None,
+            },
+            super::tap::Sent::Landed {
+                signature: "signature".to_string(),
+                replay: None,
+            },
+        ];
+        let tests = super::recorded(sent, "suite-order");
+        let names: Vec<&str> = tests.iter().map(|test| test.name.as_str()).collect();
+        assert_eq!(names, ["First", "Second"], "the latest failure is the last one");
     }
 
     #[test]

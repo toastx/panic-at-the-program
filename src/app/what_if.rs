@@ -1,7 +1,7 @@
 //! Replays a recorded transaction with edited inputs. Accounts, flags,
 //! arguments, clock and compute can change; the program binary never does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use litesvm::LiteSVM;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use solana_transaction::versioned::VersionedTransaction;
 use super::idl::{self, Slot, Type};
 use super::solana::{self, Status, TOKEN, TOKEN_2022, Tx, base64_encode, bs58_decode, bs58_encode};
 
-pub const CLOCK: &str = "SysvarC1ock11111111111111111111111111111111";
+pub const CLOCK: Address = Address::from_str_const("SysvarC1ock11111111111111111111111111111111");
 const COMPUTE_BUDGET: Address = Address::from_str_const("ComputeBudget111111111111111111111111111111");
 const NATIVE_LOADER: Address = Address::from_str_const("NativeLoader1111111111111111111111111111111");
 const SYSVARS: Address = Address::from_str_const("Sysvar1111111111111111111111111111111111111");
@@ -25,8 +25,6 @@ const TOKEN_STATE: usize = 108;
 const FROZEN: u8 = 2;
 
 pub type Accounts = HashMap<Address, Account>;
-/// The accounts a transaction names, None for those that do not exist.
-type Loaded = Vec<(Address, Option<Account>)>;
 
 /// One transaction a test sent, with the accounts as they were before it ran.
 #[derive(Clone)]
@@ -36,12 +34,46 @@ pub struct Replay {
     accounts: Accounts,
 }
 
-/// Everything a test run recorded, by the key each transaction opens under.
-#[derive(Clone, Default)]
+/// Everything a test run recorded.
+#[derive(Default)]
 pub struct Recording {
-    pub replays: HashMap<String, Replay>,
+    /// By the key each transaction opens under, in the order they were sent.
+    pub replays: Vec<(String, Replay)>,
     /// Programs and their data: large, and the same for every transaction.
     pub programs: Accounts,
+}
+
+impl Recording {
+    fn position(&self, key: &str) -> Option<usize> {
+        self.replays.iter().position(|(known, _)| known == key)
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.position(key).is_some()
+    }
+
+    /// The accounts a transaction ran against, as `solana::show_accounts` takes them.
+    pub fn accounts(&self, key: &str) -> Option<Value> {
+        let (_, replay) = &self.replays[self.position(key)?];
+        let found = |key| replay.accounts.get(key).or_else(|| self.programs.get(key));
+        Some(accounts_json(replay.keys.iter().map(|key| (key, found(key)))))
+    }
+
+    pub fn lab(&self, cluster: &str, key: &str) -> Result<Lab, String> {
+        let at = self.position(key).ok_or("not recorded")?;
+        let (_, replay) = &self.replays[at];
+        // An edit may name any account the run saw, as it was at the time: the
+        // last to be inserted is the last one recorded before this transaction.
+        let (earlier, later) = self.replays.split_at(at);
+        let mut accounts = Accounts::new();
+        for (_, seen) in later.iter().rev().chain(earlier) {
+            accounts.extend(seen.accounts.clone());
+        }
+        // What this one found missing stays missing.
+        accounts.retain(|key, _| !replay.keys.contains(key));
+        accounts.extend(self.programs.clone());
+        Lab::new(cluster, replay, &accounts)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -67,7 +99,7 @@ enum Change {
     Missing,
     Lamports(u64),
     Owner(Address),
-    Executable(bool),
+    NotExecutable,
     /// Data, the Clock's included.
     Bytes(usize, Vec<u8>),
 }
@@ -85,7 +117,7 @@ impl Change {
             Change::Missing => *account = Account::default(),
             Change::Lamports(lamports) => account.lamports = *lamports,
             Change::Owner(owner) => account.owner = *owner,
-            Change::Executable(executable) => account.executable = *executable,
+            Change::NotExecutable => account.executable = false,
             Change::Bytes(offset, bytes) => return overwrite(&mut account.data, *offset, bytes),
         }
         Ok(())
@@ -128,11 +160,10 @@ fn account_json(account: &Account) -> Value {
     })
 }
 
-/// Shows these accounts, not the chain's, wherever `cluster` is read.
-fn remember(cluster: &str, accounts: impl IntoIterator<Item = (Address, Option<Account>)>) {
-    for (key, account) in accounts {
-        solana::remember_account(cluster, &key.to_string(), account.as_ref().map(account_json));
-    }
+fn accounts_json<'a>(accounts: impl Iterator<Item = (&'a Address, Option<&'a Account>)>) -> Value {
+    accounts
+        .map(|(key, account)| (key.to_string(), account.map(account_json)))
+        .collect()
 }
 
 impl Replay {
@@ -167,11 +198,10 @@ impl Replay {
         })
     }
 
-    pub fn remember(&self, cluster: &str) {
-        remember(
-            cluster,
-            self.keys.iter().map(|key| (*key, self.accounts.get(key).cloned())),
-        );
+    /// Every use of an account by an instruction.
+    fn uses(&self, key: Address) -> impl Iterator<Item = &AccountMeta> {
+        let metas = self.instructions.iter().flat_map(|instruction| &instruction.accounts);
+        metas.filter(move |meta| meta.pubkey == key)
     }
 }
 
@@ -256,25 +286,37 @@ fn overwrite(data: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), String>
     Ok(())
 }
 
-fn is_token(account: &Account) -> bool {
-    [TOKEN, TOKEN_2022].contains(&account.owner.to_string().as_str()) && account.data.len() >= 165
+/// A token account, not a mint or a multisig. Past the plain size, Token-2022
+/// says which it is after the base layout.
+pub fn is_token(account: &Account) -> bool {
+    const MULTISIG: usize = 355;
+    [TOKEN, TOKEN_2022].contains(&account.owner.to_string().as_str())
+        && match account.data.len() {
+            165 => true,
+            MULTISIG => false,
+            _ => account.data.get(165) == Some(&2),
+        }
 }
 
 impl Lab {
-    pub fn new(cluster: &str, replay: &Replay, programs: &Accounts) -> Result<Self, String> {
+    /// `others` are programs, and accounts an edit may bring in.
+    pub fn new(cluster: &str, replay: &Replay, others: &Accounts) -> Result<Self, String> {
         let mut svm = LiteSVM::new()
             .with_sigverify(false)
             .with_blockhash_check(false)
             .with_log_bytes_limit(None);
+        let mut accounts = others.clone();
+        accounts.extend(replay.accounts.clone());
+        accounts.retain(|_, account| account.owner != NATIVE_LOADER);
         // A program is compiled when it is set, from data that must be there
-        // already and against the clock of that moment.
-        let mut accounts: Vec<_> = replay.accounts.iter().chain(programs).collect();
-        accounts.sort_by_key(|(key, account)| (account.executable, key.to_string() != CLOCK));
-        for (key, account) in accounts {
-            if account.owner != NATIVE_LOADER {
-                svm.set_account(*key, account.clone())
-                    .map_err(|err| format!("{key}: {err}"))?;
-            }
+        // already, and is hidden in the slot before. Nothing is before slot 0.
+        let mut genesis = svm.get_account(&CLOCK).unwrap_or_default();
+        let clock = accounts.remove(&CLOCK).unwrap_or_else(|| genesis.clone());
+        genesis.data[..8].fill(0);
+        let mut accounts: Vec<_> = accounts.into_iter().collect();
+        accounts.sort_by_key(|(_, account)| account.executable);
+        for (key, account) in [(CLOCK, genesis)].into_iter().chain(accounts).chain([(CLOCK, clock)]) {
+            svm.set_account(key, account).map_err(|err| format!("{key}: {err}"))?;
         }
 
         let mut names: Vec<(String, Address)> = Vec::new();
@@ -286,17 +328,16 @@ impl Lab {
             let specs = idl::instruction(&idl, &instruction.data).map_or_else(Vec::new, |decoded| decoded.specs);
             for (spec, meta) in specs.into_iter().zip(&instruction.accounts) {
                 // The first use of a name keeps it; `#n` still reaches the rest.
-                if !names
-                    .iter()
-                    .any(|(name, key)| *name == spec.name || *key == meta.pubkey)
-                {
+                if spec.name != "args" && !names.iter().any(|(name, _)| *name == spec.name) {
                     names.push((spec.name, meta.pubkey));
                 }
             }
-            for slot in idl::argument_slots(&idl, &instruction.data) {
-                if !arguments.iter().any(|(_, seen)| seen.name == slot.name) {
-                    arguments.push((index, slot));
+            for mut slot in idl::argument_slots(&idl, &instruction.data) {
+                // Numbered like the instructions on the Execution screen.
+                if arguments.iter().any(|(_, seen)| seen.name == slot.name) {
+                    slot.name = format!("{}.{}", index + 1, slot.name);
                 }
+                arguments.push((index, slot));
             }
         }
         for (index, key) in replay.keys.iter().enumerate() {
@@ -349,13 +390,7 @@ impl Lab {
     }
 
     fn parse(&self, text: &str) -> Result<Vec<Edit>, String> {
-        let mut edits = text
-            .split(',')
-            .map(|part| self.edit(part.trim()))
-            .collect::<Result<Vec<_>, _>>()?;
-        // Last, so a copy carries the other edits to the new address.
-        edits.sort_by_key(|edit| matches!(edit, Edit::Address { .. }));
-        Ok(edits)
+        text.split(',').map(|part| self.edit(part.trim())).collect()
     }
 
     fn edit(&self, text: &str) -> Result<Edit, String> {
@@ -365,6 +400,8 @@ impl Lab {
             .ok_or_else(|| format!("`{text}` is not `name = value`"))?;
         let (head, rest) = path.split_once('.').unwrap_or((path, ""));
         match (head, rest) {
+            // First, for an account named like one of the others.
+            (_, "") if ["missing", "frozen"].contains(&value) => self.account_edit(self.key(head)?, rest, value),
             ("compute", "") => Ok(Edit::Compute(parsed(value)?)),
             ("slot", "") => self.clock(0, value),
             ("epoch", "") => self.clock(16, value),
@@ -386,31 +423,46 @@ impl Lab {
     }
 
     fn clock(&self, offset: usize, value: &str) -> Result<Edit, String> {
-        let key = Address::from_str_const(CLOCK);
-        let data = self.svm.get_account(&key).unwrap_or_default().data;
+        let data = self.svm.get_account(&CLOCK).unwrap_or_default().data;
         let moved = shifted(solana::u64_at(&data, offset) as i64, value)?;
-        Ok(Edit::Account(key, Change::Bytes(offset, moved.to_le_bytes().to_vec())))
+        // Only the time itself has a before zero.
+        if moved < 0 && offset != 32 {
+            return Err(format!("`{value}` is before the first one"));
+        }
+        Ok(Edit::Account(
+            CLOCK,
+            Change::Bytes(offset, moved.to_le_bytes().to_vec()),
+        ))
     }
 
     fn account_edit(&self, key: Address, field: &str, value: &str) -> Result<Edit, String> {
+        let account = self.svm.get_account(&key).unwrap_or_default();
+        let used = key == self.replay.keys[0] || self.replay.uses(key).next().is_some();
         let change = match (field, value) {
+            ("signer" | "writable" | "address", _) if !used => {
+                return Err("no instruction takes it as an account".to_string());
+            }
             ("signer", _) => return Ok(Edit::Flag(key, Flag::Signer, parsed(value)?)),
             ("writable", _) => return Ok(Edit::Flag(key, Flag::Writable, parsed(value)?)),
             ("address", _) => {
                 let copy = value == "copy";
                 let to = if copy { derived(&key, "copy") } else { address(value)? };
+                if !copy && self.svm.get_account(&to).is_none() && !self.replay.keys.contains(&to) {
+                    return Err(format!("no recorded transaction used {to}, so its state is unknown"));
+                }
                 return Ok(Edit::Address { from: key, to, copy });
             }
             ("", "missing") => Change::Missing,
-            ("", "frozen") => Change::Bytes(TOKEN_STATE, vec![FROZEN]),
+            ("", "frozen") if is_token(&account) => Change::Bytes(TOKEN_STATE, vec![FROZEN]),
+            ("", "frozen") => return Err("only a token account can be frozen".to_string()),
             ("lamports", "below-rent") => {
-                let size = self.svm.get_account(&key).unwrap_or_default().data.len();
-                Change::Lamports(self.svm.minimum_balance_for_rent_exemption(size) - 1)
+                Change::Lamports(self.svm.minimum_balance_for_rent_exemption(account.data.len()) - 1)
             }
             ("lamports", _) => Change::Lamports(parsed(value)?),
             ("owner", "other") => Change::Owner(derived(&key, "owner")),
             ("owner", _) => Change::Owner(address(value)?),
-            ("executable", _) => Change::Executable(parsed(value)?),
+            // Making one executable would take a program to put in it.
+            ("executable", "false") => Change::NotExecutable,
             _ => self.data_change(&key, field, value)?,
         };
         Ok(Edit::Account(key, change))
@@ -428,36 +480,27 @@ impl Lab {
         Ok(Change::Bytes(slot.offset, encode(&slot.ty, value)?))
     }
 
-    /// Runs the edited transaction: a `getTransaction` response, and the
-    /// accounts it started from.
-    fn run(&self, edits: &[Edit]) -> Result<(Value, Loaded), String> {
+    /// Runs the edited transaction: a `getTransaction` response, with the
+    /// accounts it started from beside it.
+    fn run(&self, edits: &[Edit]) -> Result<Value, String> {
         let mut svm = self.svm.clone();
         let mut instructions = self.replay.instructions.clone();
         let mut payer = self.replay.keys[0];
+        // Set together at the end: until it has lamports, the VM drops an account.
+        let mut accounts = BTreeMap::new();
+        let mut moved = HashMap::new();
+        let current = |key: &Address| self.svm.get_account(key).unwrap_or_default();
 
         for edit in edits {
-            let metas = instructions
-                .iter_mut()
-                .flat_map(|instruction| &mut instruction.accounts);
             match edit {
                 Edit::Account(key, change) => {
-                    let mut account = svm.get_account(key).unwrap_or_default();
-                    change.apply(&mut account)?;
-                    svm.set_account(*key, account).map_err(|err| err.to_string())?;
+                    change.apply(accounts.entry(*key).or_insert_with(|| current(key)))?;
                 }
-                Edit::Address { from, to, copy } => {
-                    if *copy {
-                        let original = svm.get_account(from).unwrap_or_default();
-                        svm.set_account(*to, original).map_err(|err| err.to_string())?;
-                    }
-                    metas
-                        .filter(|meta| meta.pubkey == *from)
-                        .for_each(|meta| meta.pubkey = *to);
-                    if payer == *from {
-                        payer = *to;
-                    }
+                Edit::Address { from, to, .. } => {
+                    moved.insert(*from, *to);
                 }
                 Edit::Flag(key, flag, on) => {
+                    let metas = instructions.iter_mut().flat_map(|ix| &mut ix.accounts);
                     metas.filter(|meta| meta.pubkey == *key).for_each(|meta| match flag {
                         Flag::Signer => meta.is_signer = *on,
                         Flag::Writable => meta.is_writable = *on,
@@ -470,7 +513,7 @@ impl Lab {
                             lamports: 1_000_000_000,
                             ..Account::default()
                         };
-                        svm.set_account(payer, funds).map_err(|err| err.to_string())?;
+                        accounts.insert(payer, funds);
                     }
                 }
                 Edit::Argument {
@@ -497,31 +540,41 @@ impl Lab {
             }
         }
 
+        // After the rest, so a copy carries the other edits, and all at once,
+        // so two accounts can swap.
+        for edit in edits {
+            if let Edit::Address { from, to, copy: true } = edit {
+                let original = accounts.get(from).cloned().unwrap_or_else(|| current(from));
+                accounts.insert(*to, original);
+            }
+        }
+        let metas = instructions.iter_mut().flat_map(|ix| &mut ix.accounts);
+        for key in metas.map(|meta| &mut meta.pubkey).chain([&mut payer]) {
+            *key = *moved.get(key).unwrap_or(key);
+        }
+        for (key, account) in accounts {
+            svm.set_account(key, account).map_err(|err| err.to_string())?;
+        }
+
         let message = Message::new(&instructions, Some(&payer));
+        let message_json = message_json(&message);
         let keys = message.account_keys.clone();
-        let before: Vec<_> = keys.iter().map(|key| (*key, svm.get_account(key))).collect();
-        let mut response = json!({"slot": 0, "transaction": {"message": message_json(&message)}});
+        let read = |svm: &LiteSVM| -> Vec<_> { keys.iter().map(|key| svm.get_account(key)).collect() };
+        let before = read(&svm);
         let transaction = VersionedTransaction {
             signatures: vec![Default::default(); message.header.num_required_signatures.into()],
             message: VersionedMessage::Legacy(message),
         };
-        let (err, meta, after) = match svm.simulate_transaction(transaction) {
-            Ok(done) => (Value::Null, done.meta, done.post_accounts),
-            Err(failed) => (json!(failed.err), failed.meta, Vec::new()),
+        let (err, meta) = match svm.send_transaction(transaction) {
+            Ok(meta) => (Value::Null, meta),
+            Err(failed) => (json!(failed.err), failed.meta),
         };
-        let lamports = |account: &Option<Account>| account.as_ref().map_or(0, |account| account.lamports);
-        let pre: Vec<u64> = before.iter().map(|(_, account)| lamports(account)).collect();
-        let post: Vec<u64> = before
-            .iter()
-            .map(|(key, account)| {
-                after
-                    .iter()
-                    .find(|(changed, _)| changed == key)
-                    .map_or(lamports(account), |(_, account)| {
-                        Account::from(account.clone()).lamports
-                    })
-            })
-            .collect();
+        let after = read(&svm);
+        let lamports = |accounts: &[Option<Account>]| -> Vec<u64> {
+            let each = accounts.iter().map(Option::as_ref);
+            each.map(|account| account.map_or(0, |account| account.lamports))
+                .collect()
+        };
         let inner: Vec<Value> = meta
             .inner_instructions
             .iter()
@@ -531,27 +584,53 @@ impl Lab {
                 json!({"index": index, "instructions": calls})
             })
             .collect();
-        response["meta"] = json!({
+        let meta = json!({
             "err": err,
             "logMessages": meta.logs,
             "computeUnitsConsumed": meta.compute_units_consumed,
             "fee": meta.fee,
             "innerInstructions": inner,
-            "preBalances": pre,
-            "postBalances": post,
+            "preBalances": lamports(&before),
+            "postBalances": lamports(&after),
+            "preTokenBalances": self.token_balances(&before),
+            "postTokenBalances": self.token_balances(&after),
         });
-        Ok((json!({"result": response}), before))
+        Ok(json!({
+            "result": {"slot": 0, "transaction": {"message": message_json}, "meta": meta},
+            "patp": {"accounts": accounts_json(keys.iter().zip(before.iter().map(Option::as_ref)))},
+        }))
+    }
+
+    fn token_balances(&self, accounts: &[Option<Account>]) -> Vec<Value> {
+        let tokens = accounts.iter().enumerate().filter_map(|(index, account)| {
+            let data = &account.as_ref().filter(|account| is_token(account))?.data;
+            let mint = Address::new_from_array(data[..32].try_into().ok()?);
+            // ponytail: a mint no transaction named reads as raw units, which
+            // the tap avoids by fetching it.
+            let decimals = self.svm.get_account(&mint).and_then(|mint| mint.data.get(44).copied());
+            let scale = 10f64.powi(decimals.unwrap_or(0).into());
+            Some(json!({
+                "accountIndex": index,
+                "mint": mint.to_string(),
+                "uiTokenAmount": {"uiAmount": solana::u64_at(data, 64) as f64 / scale},
+            }))
+        });
+        tokens.collect()
     }
 
     /// Runs `text` and leaves the result where `solana::fetch` finds it, under
     /// the key it returns.
     pub fn open(&self, text: &str) -> Result<Tx, String> {
         let edits = if text.is_empty() { Vec::new() } else { self.parse(text)? };
-        let (value, accounts) = self.run(&edits)?;
+        let value = self.run(&edits)?;
         let key = format!("what if {text}");
-        remember(&self.cluster, accounts);
         solana::remember(&self.cluster, &key, value.clone());
-        Ok(crate::ai::analyze(&key, &self.cluster, &value))
+        // Diagnosed against its own accounts, which are not the open ones.
+        let accounts = value["patp"]["accounts"].clone();
+        let open = solana::show_accounts((self.cluster.clone(), accounts));
+        let tx = crate::ai::analyze(&key, &self.cluster, &value);
+        solana::show_accounts(open);
+        Ok(tx)
     }
 
     /// Err when the edit itself makes no sense, so nothing ran.
@@ -564,20 +643,15 @@ impl Lab {
     /// The edge cases worth trying on any transaction, as edit text.
     pub fn sweep(&self) -> Vec<String> {
         let mut cases = Vec::new();
-        for (name, key) in &self.names {
-            let Some(account) = self.svm.get_account(key) else {
+        for key in &self.replay.keys {
+            let name = self.names.iter().find(|(_, named)| named == key);
+            let (Some((name, _)), Some(account)) = (name, self.svm.get_account(key)) else {
                 continue;
             };
             if account.executable || [NATIVE_LOADER, SYSVARS].contains(&account.owner) {
                 continue;
             }
-            let metas = || {
-                self.replay
-                    .instructions
-                    .iter()
-                    .flat_map(|instruction| &instruction.accounts)
-                    .filter(|meta| meta.pubkey == *key)
-            };
+            let metas = || self.replay.uses(*key);
             if metas().next().is_none() {
                 continue;
             }
@@ -795,17 +869,9 @@ pub(crate) mod tests {
     fn a_result_shows_the_state_it_ran_with() {
         let lab = lab();
         let tx = lab.open("#1.data.amount = 7").unwrap();
-        let source = tx
-            .accounts
-            .iter()
-            .find(|a| a.key == Address::new_from_array([2; 32]).to_string());
-        let states = solana::account_states("what-if-tests", &[source.unwrap().key.clone()]);
-        let state = states.values().next().expect("remembered, not fetched");
-        assert_eq!(solana::u64_at(&state.data, 64), 7);
-        assert!(
-            solana::fetch("what-if-tests", &tx.signature).is_ok(),
-            "opens like any other"
-        );
+        let value = solana::fetch("what-if-tests", &tx.signature).expect("opens like any other");
+        let source = account(&value["patp"]["accounts"][key(2).to_string()]).unwrap();
+        assert_eq!(solana::u64_at(&source.data, 64), 7);
         assert_eq!(tx.fee, 5000);
         assert_eq!(tx.payer.as_ref().map(|(_, lamports)| *lamports), Some(1_000_000_000));
     }
@@ -827,6 +893,197 @@ pub(crate) mod tests {
         let trials: Vec<Trial> = sweep.into_iter().map(|text| lab.attempt(text).unwrap()).collect();
         assert!(trials.iter().any(|trial| trial.rejected.is_none()));
         assert!(trials.iter().any(|trial| trial.rejected.is_some()));
+    }
+
+    fn key(n: u8) -> Address {
+        Address::new_from_array([n; 32])
+    }
+
+    /// The transfer, on a validator at `slot` that has the Token program.
+    fn at_slot(slot: u64) -> (Replay, Accounts) {
+        let mut replay = transfer();
+        let mut data = vec![0; 40];
+        data[..8].copy_from_slice(&slot.to_le_bytes());
+        let clock = Account {
+            lamports: 1,
+            data,
+            owner: SYSVARS,
+            ..Account::default()
+        };
+        replay.accounts.insert(CLOCK, clock);
+        let token: Address = TOKEN.parse().unwrap();
+        let program = LiteSVM::new().get_account(&token).unwrap();
+        (replay, HashMap::from([(token, program)]))
+    }
+
+    /// The transfer, with an IDL that names its accounts and argument.
+    fn named(cluster: &str, accounts: Value, replay: &Replay) -> Lab {
+        let idl = json!({"instructions": [{
+            "name": "transfer",
+            "discriminant": {"value": 3},
+            "accounts": accounts,
+            "args": [{"name": "amount", "type": "u64"}],
+        }]});
+        solana::remember(cluster, &format!("idl-{TOKEN}"), idl);
+        Lab::new(cluster, replay, &Accounts::new()).unwrap()
+    }
+
+    #[test]
+    fn a_swap_exchanges_two_accounts() {
+        let swap = format!("#1.address = {}, #2.address = {}", key(3), key(2));
+        // The source is now the account that holds nothing.
+        assert!(outcome(&lab(), &swap).contains("0x1"));
+    }
+
+    #[test]
+    fn nested_accounts_keep_their_own_names() {
+        let nested = json!([{"name": "tokens", "accounts": [{"name": "from"}, {"name": "to"}]}, {"name": "authority"}]);
+        let lab = named("what-if-nested", nested, &transfer());
+        for (name, n) in [("from", 2), ("to", 3), ("authority", 1)] {
+            assert_eq!(lab.key(name), Ok(key(n)), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_name_in_the_idl_can_be_edited() {
+        let accounts = json!([{"name": "epoch"}, {"name": "to"}, {"name": "authority"}]);
+        // Sent twice, the second time from an account to itself.
+        let mut replay = transfer();
+        let mut again = replay.instructions[0].clone();
+        again.accounts[1] = again.accounts[0].clone();
+        replay.instructions.push(again);
+        let lab = named("what-if-names", accounts.clone(), &replay);
+        assert_eq!(outcome(&lab, ""), "ok");
+        assert_ne!(outcome(&lab, "epoch = missing"), "ok");
+        assert_eq!(outcome(&lab, "args.amount = 60"), "ok");
+        assert_eq!(outcome(&lab, "args.2.amount = 60"), "ok");
+        assert!(outcome(&lab, "args.2.amount = 61").contains("0x1"));
+
+        replay.instructions.remove(0);
+        let lab = named("what-if-names", accounts, &replay);
+        assert_eq!(outcome(&lab, "to.data.amount = 40"), "ok");
+        let sweep = lab.sweep();
+        assert!(
+            !sweep.iter().any(|text| text.starts_with("to")),
+            "once is enough: {sweep:?}"
+        );
+    }
+
+    #[test]
+    fn an_edit_must_fit_the_account_it_changes() {
+        let token_2022: Address = TOKEN_2022.parse().unwrap();
+        let mut replay = transfer();
+        // A mint with a close authority, as long as a token account.
+        let mut data = vec![0; 202];
+        (data[45], data[165], data[166], data[168]) = (1, 1, 3, 32);
+        let mint = Account {
+            lamports: 5_000_000,
+            data,
+            owner: token_2022,
+            ..Account::default()
+        };
+        replay.accounts.insert(key(3), mint);
+        replay.accounts.get_mut(&key(1)).unwrap().data = vec![0; 200];
+        let lab = Lab::new("what-if-tests", &replay, &Accounts::new()).unwrap();
+        for text in [
+            "#0 = frozen",
+            "#2 = frozen",
+            "#2.data.amount = 0",
+            "#1.executable = true",
+            // The program itself: no instruction takes it as an account.
+            "#3.address = copy",
+            "#3.signer = true",
+        ] {
+            assert!(
+                outcome(&lab, text).contains("not run"),
+                "{text}: {}",
+                outcome(&lab, text)
+            );
+        }
+        assert!(
+            !lab.sweep()
+                .iter()
+                .any(|text| text.starts_with("#2") && text.contains("amount"))
+        );
+    }
+
+    #[test]
+    fn a_program_runs_at_any_slot() {
+        let (replay, programs) = at_slot(1_000);
+        let lab = Lab::new("what-if-tests", &replay, &programs).unwrap();
+        for text in ["", "slot = -1", "slot = 0", "slot = 999", "slot = +1", "slot = -1000"] {
+            assert_eq!(outcome(&lab, text), "ok", "`{text}`");
+        }
+        for text in ["slot = -1001", "epoch = -1"] {
+            assert!(outcome(&lab, text).contains("not run"), "`{text}`");
+        }
+    }
+
+    #[test]
+    fn an_edit_can_use_any_account_the_run_saw() {
+        let holding = |amount: u64| {
+            let mut replay = transfer();
+            let mut account = replay.accounts[&key(2)].clone();
+            account.data[64..72].copy_from_slice(&amount.to_le_bytes());
+            replay.keys.push(key(5));
+            replay.accounts.insert(key(5), account);
+            replay
+        };
+        let mut nothing_yet = transfer();
+        nothing_yet.accounts.remove(&key(3));
+        let sent = [("before", holding(50)), ("this", nothing_yet), ("after", holding(10))];
+        let recording = Recording {
+            replays: sent.map(|(key, replay)| (key.to_string(), replay)).into(),
+            ..Recording::default()
+        };
+        let lab = recording.lab("what-if-tests", "this").unwrap();
+        assert_ne!(outcome(&lab, ""), "ok", "#2 is only created later");
+        let both = format!("#1.address = {}, #2.address = {}", key(5), key(2));
+        assert_eq!(outcome(&lab, &both), "ok", "it held 50 at the time, not 10");
+        assert!(outcome(&lab, &format!("#1.address = {}", key(6))).contains("state is unknown"));
+    }
+
+    #[test]
+    fn precompiles_run() {
+        let program = "Ed25519SigVerify111111111111111111111111111";
+        let message = json!({
+            "accountKeys": [key(1).to_string(), program],
+            "header": {"numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 1},
+            // No signatures to check, which is valid.
+            "instructions": [{"programIdIndex": 1, "accounts": [], "data": bs58_encode(&[0, 0])}],
+        });
+        let replay = Replay::new(&message, transfer().accounts).unwrap();
+        let lab = Lab::new("what-if-tests", &replay, &Accounts::new()).unwrap();
+        assert_eq!(outcome(&lab, ""), "ok");
+    }
+
+    #[test]
+    fn edits_to_a_missing_account_add_up_in_any_order() {
+        let mut replay = transfer();
+        replay.accounts.remove(&key(3));
+        let lab = Lab::new("what-if-tests", &replay, &Accounts::new()).unwrap();
+        for text in ["#2.owner = other, #2.lamports = 9", "#2.lamports = 9, #2.owner = other"] {
+            let value = lab.run(&lab.parse(text).unwrap()).unwrap();
+            let account = account(&value["patp"]["accounts"][key(3).to_string()]).unwrap();
+            assert_eq!(
+                (account.lamports, account.owner),
+                (9, derived(&key(3), "owner")),
+                "`{text}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_shows_what_moved() {
+        let moved = |text: &str| -> Vec<(String, f64, f64)> {
+            let tx = lab().open(text).unwrap();
+            tx.balances.into_iter().map(|b| (b.key, b.before, b.after)).collect()
+        };
+        let fee = (key(1).to_string(), 1.0, 0.999_995);
+        let tokens = [(key(2).to_string(), 100.0, 60.0), (key(3).to_string(), 0.0, 40.0)];
+        assert_eq!(moved(""), [vec![fee.clone()], tokens.to_vec()].concat());
+        assert_eq!(moved("#1.data.amount = 1"), [fee], "a failure still pays");
+        assert!(moved("#0.lamports = 1").is_empty(), "unless it could not");
     }
 
     /// `cargo test --release what_if -- --ignored --nocapture`

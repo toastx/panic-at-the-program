@@ -2066,7 +2066,7 @@ fn run_screen_counts_tests_and_renders_outcome() {
 
     run.finish(Outcome::Open {
         cluster: "localnet",
-        keys: vec!["sig".into()],
+        key: "sig".into(),
         verdict: suite::Verdict::Failed(1),
         recording: Default::default(),
     });
@@ -2215,7 +2215,7 @@ fn test_runs_share_one_file_and_never_overwrite() {
 fn verdict(response: &Value) -> Value {
     let request = crate::suite::tap::SEND_REQUEST.as_bytes();
     let capture = crate::suite::tap::capture(request, response.to_string().as_bytes()).expect("a failure");
-    let case = suite::captured(&[capture]).pop().expect("a case");
+    let case = suite::captured(&capture).expect("a case");
     ai::json(&ai::analyze("simulation", "tests", &suite::transaction_json(&case)))
 }
 
@@ -2908,9 +2908,11 @@ fn recorded_app(cluster: &str) -> App {
     let replay = crate::app::what_if::tests::transfer();
     let lab = crate::app::what_if::Lab::new(cluster, &replay, &Default::default()).unwrap();
     let landed = lab.open("").unwrap();
-    solana::remember(cluster, "1/Transfer", solana::load(cluster, &landed.signature).unwrap());
+    let mut response = solana::load(cluster, &landed.signature).unwrap();
+    response.as_object_mut().unwrap().remove("patp");
+    solana::remember(cluster, "1/Transfer", response);
     let mut app = App::new(cluster.to_string());
-    app.recording.replays.insert("1/Transfer".to_string(), replay);
+    app.recording.replays.push(("1/Transfer".to_string(), replay));
     app.open_transaction("1/Transfer");
     app
 }
@@ -2968,18 +2970,74 @@ fn a_typed_what_if_opens_as_a_transaction_and_comes_back() {
     press(&mut app, KeyCode::Esc);
     assert!(app.screen == Screen::WhatIf);
     assert_eq!(app.tx().unwrap().signature, "1/Transfer");
-    let source = app
-        .tx()
-        .unwrap()
-        .accounts
-        .iter()
-        .map(|a| a.key.clone())
-        .collect::<Vec<_>>();
-    let states = solana::account_states("what-if-typed", &source);
-    assert!(
-        states.values().any(|s| s.data.len() == 165 && s.data[64] == 100),
-        "the test's own state is back"
-    );
+    assert_eq!(source_amount(&mut app), Some(100), "the test's own state is back");
+}
+
+/// What the transfer's source holds, opened from the transaction on screen.
+fn source_amount(app: &mut App) -> Option<u64> {
+    let source = app.tx()?.accounts.iter().find(|a| a.writable && !a.signer)?.key.clone();
+    app.account = None;
+    app.drill_into_account(&source);
+    let amount = app.account.as_ref().map(|account| solana::u64_at(&account.data, 64));
+    press(app, KeyCode::Esc);
+    amount
+}
+
+#[test]
+fn a_what_if_never_changes_another_transaction() {
+    let cluster = "what-if-apart";
+    let mut app = recorded_app(cluster);
+    // An older run's transaction on the same accounts, whose state is unknown.
+    solana::remember(cluster, "0/Transfer", solana::load(cluster, "1/Transfer").unwrap());
+    press(&mut app, KeyCode::Char('w'));
+    app.mode = Mode::Edit("#1.data.amount = 7".to_string());
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.screen == Screen::Overview);
+    assert_eq!(source_amount(&mut app), Some(100));
+
+    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.tx().unwrap().signature, "what if #1.data.amount = 7");
+    assert_eq!(source_amount(&mut app), Some(7), "a result shows what it ran with");
+    app.open_transaction("0/Transfer");
+    assert_eq!(source_amount(&mut app), None);
+}
+
+#[test]
+fn a_recorded_transaction_shows_the_program_it_called() {
+    let token = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    let mut app = recorded_app("what-if-program");
+    let account = json!({"lamports": 1, "owner": solana::SYSTEM, "executable": true, "data": ["", "base64"]});
+    let program = crate::app::what_if::account(&account).unwrap();
+    app.recording.programs.insert(token.parse().unwrap(), program);
+    app.open_transaction("1/Transfer");
+    app.drill_into_account(token);
+    assert_eq!(app.message, "");
+    assert_eq!(app.account.as_ref().unwrap().key, token);
+}
+
+#[test]
+fn a_long_edit_keeps_its_end_and_its_error_in_view() {
+    let mut app = recorded_app("what-if-long");
+    press(&mut app, KeyCode::Char('w'));
+    let accounts = &app.tx().unwrap().accounts;
+    let edit = format!("#1.address = {}, #2.owner = {}xx", accounts[2].key, accounts[1].key);
+    app.mode = Mode::Edit(edit);
+    press(&mut app, KeyCode::Enter);
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("xx▏"), "{screen}");
+    assert!(screen.contains("is not an address"), "{screen}");
+}
+
+#[test]
+fn an_empty_edit_is_no_edit() {
+    let mut app = recorded_app("what-if-empty");
+    press(&mut app, KeyCode::Char('w'));
+    app.mode = Mode::Edit("  ".to_string());
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app.what_if.as_ref().unwrap().typed.is_empty());
 }
 
 #[test]
