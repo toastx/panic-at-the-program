@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::app::what_if::{Recording, Replay};
+
 /// Pseudo-cluster the reconstructed failures are cached under.
 pub const CLUSTER: &str = "tests";
 
@@ -547,20 +549,11 @@ pub fn captured(captures: &[tap::Capture]) -> Vec<Case> {
         let name = logs
             .iter()
             .flatten()
-            .find_map(|line| {
-                line.split_once("Program log: Instruction: ")
-                    .map(|(_, name)| name.trim().to_string())
-            })
+            .find_map(|line| instruction_name(line))
             .unwrap_or_else(|| format!("failure {}", cases.len() + 1));
         // Two tests can fail the same instruction, and keys come from the name.
         let taken = cases.iter().filter(|seen| seen.name.starts_with(&name)).count();
-        let decoded = capture.transaction.as_ref().and_then(|(transaction, encoding)| {
-            let bytes = match encoding.as_str() {
-                "base64" => crate::app::solana::base64_decode(transaction),
-                _ => crate::app::solana::bs58_decode(transaction),
-            };
-            crate::app::solana::decode_message(&bytes)
-        });
+        let decoded = capture.transaction.as_ref().and_then(tap::decode);
         let complete = decoded.as_ref().is_none_or(|message| message.accounts_complete);
         let message = decoded.map(|message| {
             let mut json = message.json;
@@ -587,11 +580,80 @@ pub fn captured(captures: &[tap::Capture]) -> Vec<Case> {
     cases
 }
 
+fn instruction_name(line: &str) -> Option<String> {
+    let (_, name) = line.split_once("Program log: Instruction: ")?;
+    Some(name.trim().to_string())
+}
+
+/// A transaction from a test run, as `solana::fetch` will return it.
+pub struct Test {
+    pub name: String,
+    pub value: Value,
+    pub replay: Option<Replay>,
+}
+
+impl Test {
+    pub fn failed(&self) -> bool {
+        !self.value["result"]["meta"]["err"].is_null()
+    }
+}
+
+impl From<&Case> for Test {
+    fn from(case: &Case) -> Self {
+        Test {
+            name: case.name.clone(),
+            value: transaction_json(case),
+            replay: None,
+        }
+    }
+}
+
+/// What the tap heard, failures last. A transaction that landed is read back
+/// from the validator, which must still be up.
+pub fn recorded(sent: Vec<tap::Sent>, cluster: &str) -> Vec<Test> {
+    let mut tests = Vec::new();
+    let (mut captures, mut replays) = (Vec::new(), Vec::new());
+    for sent in sent {
+        match sent {
+            tap::Sent::Refused { capture, replay } => {
+                captures.push(capture);
+                replays.push(replay);
+            }
+            tap::Sent::Landed { signature, replay } => {
+                let Ok(value) = crate::app::solana::fetch(cluster, &signature) else {
+                    continue;
+                };
+                // Kept with the run instead, under a name that says something.
+                crate::app::solana::evict(cluster, &signature);
+                let logs = value.pointer("/result/meta/logMessages").and_then(Value::as_array);
+                let name = logs
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find_map(instruction_name);
+                tests.push(Test {
+                    name: name.unwrap_or_else(|| "transaction".to_string()),
+                    value,
+                    replay,
+                });
+            }
+        }
+    }
+    let mut cases = captured(&captures);
+    add_payer_balance(&mut cases, cluster);
+    tests.extend(cases.iter().zip(replays).map(|(case, replay)| Test {
+        replay,
+        ..Test::from(case)
+    }));
+    tests.sort_by_key(Test::failed);
+    tests
+}
+
 /// Reads what each case's fee payer holds, while the validator is still up. The
 /// payer is whoever the decoded message says signed — not a wallet we assumed.
 /// The response is also cached under our own cluster, because the validator is
 /// gone by the time anyone clicks that account in the TUI.
-pub fn add_payer_balance(cases: &mut [Case], cluster: &str) {
+fn add_payer_balance(cases: &mut [Case], cluster: &str) {
     for case in cases {
         let Some(key) = case
             .message
@@ -648,27 +710,35 @@ pub(crate) fn transaction_json(case: &Case) -> Value {
     value
 }
 
-/// Stores the cases as one more run in the runs file, by test name.
-pub fn stash(cases: &[Case]) -> Vec<String> {
+/// Stores the tests as one more run in the runs file. Returns the key each
+/// opens under, in order, and moves the replays into `recording`.
+pub fn stash(tests: Vec<Test>, recording: &mut Recording) -> Vec<String> {
     let mut run = serde_json::Map::new();
-    let mut names = Vec::new();
-    for (index, case) in cases.iter().enumerate() {
-        let name = match case.name.trim() {
+    let mut named = Vec::new();
+    for (index, test) in tests.into_iter().enumerate() {
+        let name = match test.name.trim() {
             "" => format!("failure {}", index + 1),
             name => name.to_string(),
         };
         let name = unique(&run, name);
-        run.insert(name.clone(), transaction_json(case));
-        names.push(name);
+        run.insert(name.clone(), test.value);
+        named.push((name, test.replay));
     }
-    // In case order, not the map's: the caller opens the last one to fail.
-    match crate::app::solana::store_run(CLUSTER, run) {
-        Ok(number) => names.into_iter().map(|name| format!("{number}/{name}")).collect(),
-        Err(_) => Vec::new(),
-    }
+    // In test order, not the map's: the caller opens the last one.
+    let Ok(number) = crate::app::solana::store_run(CLUSTER, run) else {
+        return Vec::new();
+    };
+    named
+        .into_iter()
+        .map(|(name, replay)| {
+            let key = format!("{number}/{name}");
+            recording.replays.extend(replay.map(|replay| (key.clone(), replay)));
+            key
+        })
+        .collect()
 }
 
-/// Two failures from one test: number the later ones rather than lose them,
+/// Two transactions with one name: number the later ones rather than lose them,
 /// counting up past any name already taken, `foo #2` included.
 fn unique(run: &serde_json::Map<String, Value>, name: String) -> String {
     if !run.contains_key(&name) {

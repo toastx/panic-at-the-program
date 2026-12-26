@@ -4,11 +4,17 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use super::widgets::*;
+use crate::app::what_if::Recording;
 
 /// How a `panic test` run ended.
 pub enum Outcome {
-    /// Failed transactions found, newest last.
-    Open { cluster: &'static str, keys: Vec<String> },
+    /// Transactions found, the one to open last. Failures come after the rest.
+    Open {
+        cluster: &'static str,
+        keys: Vec<String>,
+        failed: usize,
+        recording: Recording,
+    },
     /// The suite ran but left nothing to diagnose; lines say why.
     Nothing(Vec<String>),
     /// We could not run the suite at all.
@@ -164,7 +170,7 @@ pub fn draw(f: &mut Frame, run: &Run) {
     }
     if !result.is_empty() {
         let color = match &run.outcome {
-            Some(Outcome::Open { .. } | Outcome::Error(_)) => theme().bad,
+            Some(Outcome::Open { failed: 1.., .. } | Outcome::Error(_)) => theme().bad,
             _ => theme().panel,
         };
         let block = panel("RESULT", false).border_style(Style::new().fg(color));
@@ -248,11 +254,19 @@ fn output(f: &mut Frame, area: Rect, run: &Run) {
 fn result_lines(run: &Run) -> Vec<Line<'static>> {
     match &run.outcome {
         None => Vec::new(),
-        Some(Outcome::Open { cluster, keys }) => vec![
-            Line::styled(
-                format!("✕ {} failed transaction(s) on {cluster}", keys.len()),
-                Style::new().fg(theme().bad).bold(),
-            ),
+        Some(Outcome::Open {
+            cluster, keys, failed, ..
+        }) => vec![
+            match failed {
+                0 => Line::styled(
+                    format!("✓ {} transaction(s), none failed", keys.len()),
+                    Style::new().fg(theme().ok).bold(),
+                ),
+                _ => Line::styled(
+                    format!("✕ {failed} failed transaction(s) on {cluster}"),
+                    Style::new().fg(theme().bad).bold(),
+                ),
+            },
             Line::from(vec![
                 Span::styled("press ", muted()),
                 Span::styled("Enter", Style::new().fg(theme().accent).bold()),

@@ -2067,6 +2067,8 @@ fn run_screen_counts_tests_and_renders_outcome() {
     run.finish(Outcome::Open {
         cluster: "localnet",
         keys: vec!["sig".into()],
+        failed: 1,
+        recording: Default::default(),
     });
     let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
     term.draw(|f| crate::ui::run::draw(f, &run)).unwrap();
@@ -2895,4 +2897,112 @@ fn scenarios_reach_their_expected_diagnosis() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+fn press(app: &mut App, key: KeyCode) {
+    on_key(app, KeyEvent::from(key));
+}
+
+/// A passing token transfer from a test run, open in the TUI.
+fn recorded_app(cluster: &str) -> App {
+    let replay = crate::app::what_if::tests::transfer();
+    let lab = crate::app::what_if::Lab::new(cluster, &replay, &Default::default()).unwrap();
+    let landed = lab.open("").unwrap();
+    solana::remember(cluster, "1/Transfer", solana::load(cluster, &landed.signature).unwrap());
+    let mut app = App::new(cluster.to_string());
+    app.recording.replays.insert("1/Transfer".to_string(), replay);
+    app.open_transaction("1/Transfer");
+    app
+}
+
+#[test]
+fn what_if_lists_what_succeeds_and_folds_the_rest() {
+    let mut app = recorded_app("what-if-screen");
+    assert!(render(&mut app, 120, 30).contains("w what if"));
+    press(&mut app, KeyCode::Char('w'));
+    let screen = render(&mut app, 120, 30);
+    for expected in [
+        "unchanged: ✓ passes",
+        "still succeed",
+        "#1.address = copy",
+        "▸ ",
+        "rejected",
+    ] {
+        assert!(screen.contains(expected), "missing {expected:?} in\n{screen}");
+    }
+    assert!(!screen.contains("#1 = frozen"), "rejected cases start folded");
+    assert!(!screen.contains("ends differently"));
+
+    // The fold opens in place, with each reason.
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Enter);
+    let screen = render(&mut app, 120, 40);
+    assert!(screen.contains("#1 = frozen"), "{screen}");
+    render(&mut app, 40, 10);
+}
+
+#[test]
+fn a_typed_what_if_opens_as_a_transaction_and_comes_back() {
+    let mut app = recorded_app("what-if-typed");
+    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Char('e'));
+    let Mode::Edit(text) = &mut app.mode else {
+        panic!("a prompt")
+    };
+    assert!(text.contains(" = "), "starts from the selected edit: {text}");
+    *text = "#1.data.amount = lots".to_string();
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Edit(_)), "a mistake keeps the text to fix");
+    assert!(render(&mut app, 120, 30).contains("does not fit"));
+
+    app.mode = Mode::Edit("#1.data.amount = 3, clock = +1d".to_string());
+    press(&mut app, KeyCode::Enter);
+    assert!(render(&mut app, 120, 30).contains("#1.data.amount = 3, clock = +1d"));
+
+    press(&mut app, KeyCode::Enter);
+    let result = app.tx().unwrap();
+    assert_eq!(result.status, Status::Failed);
+    assert!(result.failure.is_some(), "diagnosed like any other");
+    assert!(app.screen == Screen::Overview);
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.screen == Screen::WhatIf);
+    assert_eq!(app.tx().unwrap().signature, "1/Transfer");
+    let source = app
+        .tx()
+        .unwrap()
+        .accounts
+        .iter()
+        .map(|a| a.key.clone())
+        .collect::<Vec<_>>();
+    let states = solana::account_states("what-if-typed", &source);
+    assert!(
+        states.values().any(|s| s.data.len() == 165 && s.data[64] == 100),
+        "the test's own state is back"
+    );
+}
+
+#[test]
+fn what_if_says_when_there_is_nothing_to_replay() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Char('w'));
+    assert!(app.message.contains("panic test"));
+    assert!(app.screen != Screen::WhatIf);
+}
+
+#[test]
+fn older_runs_keep_only_their_failures() {
+    let cluster = "test-runs-passing";
+    solana::evict(cluster, "runs");
+    let run = |err: Value| {
+        let tests = serde_json::Map::from_iter([("t".to_string(), json!({"result": {"meta": {"err": err}}}))]);
+        solana::store_run(cluster, tests).unwrap()
+    };
+    run(json!("AccountInUse"));
+    run(Value::Null);
+    assert!(solana::load(cluster, "2/t").is_some());
+    run(Value::Null);
+    assert!(solana::load(cluster, "1/t").is_some(), "a failure stays");
+    assert!(solana::load(cluster, "2/t").is_none(), "a pass goes with the next run");
+    solana::evict(cluster, "runs");
 }
