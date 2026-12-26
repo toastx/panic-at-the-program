@@ -36,17 +36,41 @@ panic                          # open the TUI on devnet
 panic <signature>              # open a transaction
 panic <pubkey>                 # open an account
 panic <signature|pubkey> mainnet   # pick a cluster (mainnet, devnet, testnet, localnet, or a custom name)
-panic test                     # run the project's test suite and open its first failure
+panic test                     # run the project's test suite and open its latest failure
 panic test --verbose           # same, streaming the suite's output; Enter opens the failure
 ```
 
 ### From the test suite
 
-`panic test` finds the suite (`Anchor.toml` → `anchor test`, otherwise `cargo test`), runs it, and opens the TUI on a failed transaction from its output. While it runs, a progress screen shows each step, live pass/fail counts and the latest output line; `q` aborts. With `--verbose` it shows the full suite output (scroll with ↑↓/PgUp/PgDn, `G` to follow) and waits for Enter before opening the failure. If there is nothing to diagnose, the output and the reason stay on screen and are printed when you quit.
+`panic test` finds the suite (`Anchor.toml` → `anchor test`, otherwise `cargo test`), runs it, and opens the TUI on its latest failed transaction, or the latest one when everything passed. While it runs, a progress screen shows each step, live pass/fail counts and the latest output line; `q` aborts. With `--verbose` it shows the full suite output (scroll with ↑↓/PgUp/PgDn, `G` to follow) and waits for Enter before opening the failure. If there is nothing to diagnose, the output and the reason stay on screen and are printed when you quit.
 
 For Anchor it starts `solana-test-validator` itself and runs `anchor test --skip-local-validator`, so the failed transaction is still on the validator afterwards and opens with its accounts, balances and state diff. The validator is killed when you quit. An already-running localnet is reused instead of starting a second one.
 
 For `cargo test` suites (litesvm, `solana-program-test`, mollusk) there is no validator: the transaction is rebuilt from the program logs in the test output, under a `tests` cluster. Execution tree, logs and diagnosis work; accounts and balances are empty.
+
+### What if
+
+Press `w` on a transaction from an Anchor test run to rerun it with edited inputs. The program stays the same: only accounts, flags, arguments, the clock and the compute limit change. Everything runs in memory, starting from the accounts as they were just before the test sent the transaction.
+
+panic tries the usual edge cases for you (missing, wrongly owned, unsigned, copied to another address, frozen, zero and max arguments, a year earlier or later, ...) and lists the ones that **still succeed**. Those may be missing checks, or they may be fine: you decide. The rejected ones are folded away underneath. On a failing test the list shows the edits that make it pass.
+
+`Enter` opens a result like any other transaction. `e` edits one yourself; commas combine edits:
+
+| Edit | Meaning |
+|------|---------|
+| `vault = missing` | the account does not exist |
+| `vault = frozen` | a frozen token account |
+| `vault.lamports = 0` | also `below-rent` |
+| `vault.data.amount = 0` | a field from the IDL, or `amount`, `mint`, `owner` of a token account |
+| `vault.data[73] = 0xff00` | raw bytes, for accounts without an IDL |
+| `vault.owner = other` | or an address |
+| `vault.address = copy` | the same account at another address, or give an address |
+| `vault.signer = false` | also `writable`, `executable` |
+| `args.amount = max` | or a number |
+| `clock = +1y` | also `-30d`, `+2h`, or a unix time; `slot` and `epoch` too |
+| `compute = 5000` | the compute unit limit |
+
+Accounts are named as in the IDL; `#3` is the fourth account of the transaction. It works for transactions sent in this session, without address lookup tables. `cargo test` suites send nothing panic can record.
 
 ### Custom RPC endpoints
 
@@ -147,6 +171,7 @@ A transaction opens into a set of screens: **Overview**, **Execution** (weighted
 | `r` | Refetch |
 | `x` | Open in explorer |
 | `a` | AI export: copy the diagnosis, or open it in your agent |
+| `w` | What if: rerun a test's transaction with edited inputs |
 | `?` | Help |
 | `q` | Quit |
 
@@ -175,4 +200,3 @@ idl_dir = "target/idl"
 - [ ] **Source Invokation** — invoke panic from the workspace but running tests and reading diagnosis.
 - [ ] **Token Registry** — resolve mints to names, symbols, and decimals instead of raw pubkeys.
 - [ ] **Program Registry** — known program IDs and their IDLs, so mainnet programs decode without a local workspace.
-- [ ] **What-if simulations** — tweak accounts or instruction data and re-simulate to test a fix before shipping it.
