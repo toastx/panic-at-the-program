@@ -9,10 +9,10 @@ use crate::suite::Verdict;
 
 /// How a `panic test` run ended.
 pub enum Outcome {
-    /// Transactions found, the one to open last. Failures come after the rest.
+    /// Transactions found, and the one to open.
     Open {
         cluster: &'static str,
-        keys: Vec<String>,
+        key: String,
         verdict: Verdict,
         recording: Recording,
     },
@@ -184,7 +184,7 @@ pub fn draw(f: &mut Frame, run: &Run) {
         let color = match &run.outcome {
             Some(
                 Outcome::Open {
-                    verdict: Verdict::Passed,
+                    verdict: Verdict::Passed(_),
                     ..
                 }
                 | Outcome::Nothing(_),
@@ -273,12 +273,10 @@ fn output(f: &mut Frame, area: Rect, run: &Run) {
 fn result_lines(run: &Run) -> Vec<Line<'static>> {
     match &run.outcome {
         None => Vec::new(),
-        Some(Outcome::Open {
-            cluster, keys, verdict, ..
-        }) => vec![
+        Some(Outcome::Open { cluster, verdict, .. }) => vec![
             match verdict {
-                Verdict::Passed => Line::styled(
-                    format!("✓ {} transaction(s), none failed", keys.len()),
+                Verdict::Passed(count) => Line::styled(
+                    format!("✓ {count} transaction(s), none failed"),
                     Style::new().fg(theme().ok).bold(),
                 ),
                 Verdict::Failed(count) => Line::styled(

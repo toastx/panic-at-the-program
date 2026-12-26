@@ -633,9 +633,7 @@ pub fn simulate(cluster: &str, transaction: &str) -> Result<Value, Box<dyn std::
             "logs": value["logs"],
         }));
     };
-    let case = crate::suite::captured(&[capture])
-        .pop()
-        .ok_or("simulation reported no result")?;
+    let case = crate::suite::captured(&capture).ok_or("simulation reported no result")?;
     let tx = analyze("simulation", cluster, &crate::suite::transaction_json(&case));
     Ok(json(&tx))
 }

@@ -118,7 +118,7 @@ pub fn entries(cluster: &str) -> Vec<Entry> {
             .filter(|key| !key.starts_with("idl-") && key != RUNS)
             .map(|key| match key.strip_prefix("account-") {
                 Some(pubkey) => {
-                    let account = load(cluster, &key).map(|value| parse_account(pubkey, &value));
+                    let account = load_file(cluster, &key).map(|value| parse_account(pubkey, &value));
                     Entry {
                         kind: Kind::Account,
                         detail: account.map_or_else(
@@ -144,21 +144,27 @@ pub fn remember(cluster: &str, key: &str, value: Value) {
     MEMORY.with(|memory| memory.borrow_mut().insert(format!("{cluster}/{key}"), value));
 }
 
-/// Remembers an account as the RPC returns it. None: it does not exist.
-pub fn remember_account(cluster: &str, pubkey: &str, account: Option<Value>) {
-    let state = account.as_ref().map(account_state);
-    STATES.with(|states| states.borrow_mut().insert(format!("{cluster}/{pubkey}"), state));
-    remember(
-        cluster,
-        &format!("account-{pubkey}"),
-        json!({"result": {"value": account}}),
-    );
+/// A cluster, and accounts on it by address, as the RPC returns them. Null for
+/// one that does not exist.
+pub type Shown = (String, Value);
+
+/// Shows these accounts instead of the chain's: the ones the open transaction
+/// ran against. Returns the ones shown until now.
+pub fn show_accounts(accounts: Shown) -> Shown {
+    SHOWN.replace(accounts)
+}
+
+fn shown(cluster: &str, pubkey: &str) -> Option<Value> {
+    SHOWN.with_borrow(|(shown, accounts)| accounts.get(pubkey).filter(|_| shown == cluster).cloned())
 }
 
 /// A cached response. `<run>/<test>` keys are read out of the runs file.
 pub fn load(cluster: &str, key: &str) -> Option<Value> {
     if let Some(value) = MEMORY.with(|memory| memory.borrow().get(&format!("{cluster}/{key}")).cloned()) {
         return Some(value);
+    }
+    if let Some(account) = key.strip_prefix("account-").and_then(|pubkey| shown(cluster, pubkey)) {
+        return Some(json!({"result": {"value": account}}));
     }
     match key.split_once('/') {
         Some((run, test)) => runs(cluster).get(run)?.get(test).cloned(),
@@ -205,15 +211,17 @@ fn account_state(account: &Value) -> AccountState {
 
 thread_local! {
     static MEMORY: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
+    static SHOWN: RefCell<Shown> = RefCell::default();
     static STATES: RefCell<HashMap<String, Option<AccountState>>> = RefCell::new(HashMap::new());
     static RENT: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
 }
 
 /// The owner, balance and data of each key, fetched once per cluster and cached.
-/// Keys with no account on chain are left out.
+/// Keys with no account on chain are left out. Shown accounts come first.
 pub fn account_states(cluster: &str, keys: &[String]) -> HashMap<String, AccountState> {
     let missing: Vec<String> = keys
         .iter()
+        .filter(|key| shown(cluster, key).is_none())
         .filter(|key| STATES.with(|c| !c.borrow().contains_key(&format!("{cluster}/{key}"))))
         .cloned()
         .collect();
@@ -228,8 +236,11 @@ pub fn account_states(cluster: &str, keys: &[String]) -> HashMap<String, Account
     }
     keys.iter()
         .filter_map(|key| {
-            let state = STATES.with(|c| c.borrow().get(&format!("{cluster}/{key}")).cloned())??;
-            Some((key.clone(), state))
+            let state = match shown(cluster, key) {
+                Some(account) => (!account.is_null()).then(|| account_state(&account)),
+                None => STATES.with(|c| c.borrow().get(&format!("{cluster}/{key}")).cloned())?,
+            };
+            Some((key.clone(), state?))
         })
         .collect()
 }

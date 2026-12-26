@@ -278,12 +278,7 @@ fn parse_anchor_like(value: &Value, flavor: Flavor) -> Program {
                 })
                 .unwrap_or_else(|| sighash("global", &name));
             Instruction {
-                accounts: entry["accounts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(parse_anchor_account_spec)
-                    .collect(),
+                accounts: account_specs(&entry["accounts"]),
                 args: entry["args"]
                     .as_array()
                     .into_iter()
@@ -338,6 +333,18 @@ fn parse_anchor_like(value: &Value, flavor: Flavor) -> Program {
         accounts,
         errors: parse_errors(value["errors"].as_array(), "msg"),
     }
+}
+
+/// In the order the instruction takes them. A nested `Accounts` struct is a
+/// group with accounts of its own, not an account.
+pub fn account_specs(accounts: &Value) -> Vec<AccountSpec> {
+    let entries = accounts.as_array().into_iter().flatten();
+    entries
+        .flat_map(|entry| match &entry["accounts"] {
+            Value::Null => vec![parse_anchor_account_spec(entry)],
+            nested => account_specs(nested),
+        })
+        .collect()
 }
 
 fn parse_anchor_account_spec(entry: &Value) -> AccountSpec {
@@ -584,16 +591,6 @@ fn codama_type(value: &Value) -> Type {
         "definedTypeLinkNode" => Type::Defined(value["name"].as_str().unwrap_or_default().to_string()),
         _ => Type::Unknown,
     }
-}
-
-#[cfg(test)]
-pub fn account_specs(value: &Value) -> Vec<AccountSpec> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(parse_anchor_account_spec)
-        .collect()
 }
 
 pub fn error(program: &Program, code: u32) -> Option<(String, String)> {

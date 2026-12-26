@@ -250,7 +250,7 @@ fn open_latest(run: &mut Run) -> Option<App> {
     let outcome = run.outcome.take_if(|outcome| matches!(outcome, Outcome::Open { .. }))?;
     let Outcome::Open {
         cluster,
-        keys,
+        key,
         recording,
         ..
     } = outcome
@@ -259,9 +259,7 @@ fn open_latest(run: &mut Run) -> Option<App> {
     };
     let mut app = App::new(cluster.to_string());
     app.recording = recording;
-    if let Some(key) = keys.last() {
-        app.open_transaction(key);
-    }
+    app.open_transaction(&key);
     Some(app)
 }
 
@@ -330,12 +328,13 @@ fn run_suite(
     // Not when all is well: a passing suite prints failures it expected.
     let unexplained = !tests.iter().any(suite::Test::failed) && (tests.is_empty() || !passed);
     if have_validator && unexplained {
-        let keys = suite::failed_signatures(&output, "localnet");
-        if !keys.is_empty() {
+        let mut keys = suite::failed_signatures(&output, "localnet");
+        let failed = keys.len();
+        if let Some(key) = keys.pop() {
             return Outcome::Open {
                 cluster: "localnet",
-                verdict: suite::Verdict::Failed(keys.len()),
-                keys,
+                verdict: suite::Verdict::Failed(failed),
+                key,
                 recording,
             };
         }
@@ -346,11 +345,14 @@ fn run_suite(
     if !tests.is_empty() {
         note(format!("{} transaction(s)", tests.len()));
         let verdict = suite::verdict(&tests, passed);
-        return Outcome::Open {
-            cluster: suite::CLUSTER,
-            keys: suite::stash(tests, &mut recording),
-            verdict,
-            recording,
+        return match suite::stash(tests, &mut recording) {
+            Ok(key) => Outcome::Open {
+                cluster: suite::CLUSTER,
+                key,
+                verdict,
+                recording,
+            },
+            Err(err) => Outcome::Error(format!("could not store the run: {err}")),
         };
     }
     // A build that fails never reaches the tests, so there is nothing to
