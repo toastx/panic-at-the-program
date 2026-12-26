@@ -5,3 +5,5 @@ patp.toml
 example-tests/
 /twitter
 scripts
+.DS_Store
+future.md
