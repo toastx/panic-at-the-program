@@ -190,7 +190,10 @@ fn test_screen(
                 }
             }
         }
-        if !verbose && let Some(app) = open_latest(&mut run) {
+        // Output worth reading waits for Enter.
+        if !run.shows_logs()
+            && let Some(app) = open_latest(&mut run)
+        {
             return Ok(Ok(app));
         }
 
@@ -232,6 +235,10 @@ fn test_screen(
     suite::abort();
     Ok(Err(match run.outcome {
         None => vec!["aborted".to_string()],
+        Some(Outcome::Open {
+            verdict: suite::Verdict::Assertion,
+            ..
+        }) => run.logs,
         Some(Outcome::Open { .. }) => Vec::new(),
         Some(Outcome::Error(err)) => vec![err],
         Some(Outcome::Nothing(text)) => run.logs.into_iter().chain(text).collect(),
@@ -306,7 +313,7 @@ fn run_suite(
 
     send(Progress::Step(format!("{framework}: {}", command.join(" "))));
     note(format!("in {}", root.display()));
-    let output = match suite::run(root, &command, &|line| send(Progress::Log(line.to_string()))) {
+    let (output, passed) = match suite::run(root, &command, &|line| send(Progress::Log(line.to_string()))) {
         Ok(output) => output,
         Err(err) => return Outcome::Error(format!("could not run `{}`: {err}", command[0])),
     };
@@ -320,29 +327,29 @@ fn run_suite(
         ..Recording::default()
     };
     let mut tests = suite::recorded(record.sent, "localnet");
-    let mut source = "the rpc tap";
-    if have_validator && !tests.iter().any(suite::Test::failed) {
+    // Not when all is well: a passing suite prints failures it expected.
+    let unexplained = !tests.iter().any(suite::Test::failed) && (tests.is_empty() || !passed);
+    if have_validator && unexplained {
         let keys = suite::failed_signatures(&output, "localnet");
         if !keys.is_empty() {
             return Outcome::Open {
                 cluster: "localnet",
-                failed: keys.len(),
+                verdict: suite::Verdict::Failed(keys.len()),
                 keys,
                 recording,
             };
         }
     }
-    if tests.is_empty() {
-        tests = suite::cases(&output).iter().map(suite::Test::from).collect();
-        source = "program logs in the suite output";
+    if unexplained {
+        tests.extend(suite::cases(&output).iter().map(suite::Test::from));
     }
     if !tests.is_empty() {
-        note(format!("{} transaction(s) from {source}", tests.len()));
-        let failed = tests.iter().filter(|test| test.failed()).count();
+        note(format!("{} transaction(s)", tests.len()));
+        let verdict = suite::verdict(&tests, passed);
         return Outcome::Open {
             cluster: suite::CLUSTER,
             keys: suite::stash(tests, &mut recording),
-            failed,
+            verdict,
             recording,
         };
     }

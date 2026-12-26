@@ -2067,7 +2067,7 @@ fn run_screen_counts_tests_and_renders_outcome() {
     run.finish(Outcome::Open {
         cluster: "localnet",
         keys: vec!["sig".into()],
-        failed: 1,
+        verdict: suite::Verdict::Failed(1),
         recording: Default::default(),
     });
     let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
