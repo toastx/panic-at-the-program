@@ -3006,3 +3006,76 @@ fn older_runs_keep_only_their_failures() {
     assert!(solana::load(cluster, "2/t").is_none(), "a pass goes with the next run");
     solana::evict(cluster, "runs");
 }
+
+/// The suite `panic test` runs below: one transaction that passes, then a
+/// failure only its output tells.
+#[test]
+#[ignore = "run by a_failing_suite_is_never_reported_as_passing"]
+fn stand_in_suite() {
+    let url = std::env::args()
+        .find(|arg| arg.starts_with("http://"))
+        .expect("the tap");
+    ureq::post(url)
+        .header("Content-Type", "application/json")
+        .send(suite::tap::SEND_REQUEST)
+        .expect("sent");
+    println!("{}", std::env::var("SUITE_PRINTS").expect("what it prints"));
+    std::process::exit(1);
+}
+
+/// `run_suite` stores the run and reads the localnet url under HOME.
+#[test]
+#[ignore = "run by a_failing_suite_is_never_reported_as_passing, with a HOME of its own"]
+fn a_failing_suite_in_its_own_home() {
+    let (port, _) = suite::tap::tests::validator(|method| {
+        let result = match method {
+            "sendTransaction" => {
+                json!("5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW")
+            }
+            _ => json!({"meta": {"err": null, "logMessages": ["Program log: Instruction: Initialize"]}}),
+        };
+        json!({"result": result}).to_string()
+    });
+    workspace::set_global("rpc", "localnet", &format!("http://127.0.0.1:{port}")).unwrap();
+    let suite = std::env::current_exe().unwrap().to_string_lossy().to_string();
+    let command = [&suite, "stand_in_suite", "--ignored", "--nocapture", suite::CLUSTER_ARG];
+    let command = command.map(str::to_string).to_vec();
+    let mut run = crate::ui::run::Run::new("anchor".to_string(), false);
+    run.finish(crate::run_suite(
+        &std::env::temp_dir(),
+        suite::Framework::Anchor,
+        command,
+        &|_| {},
+    ));
+
+    if std::env::var("SUITE_PRINTS").unwrap().contains("AssertionError") {
+        assert!(run.shows_logs(), "the output that says what failed stays on screen");
+        return;
+    }
+    let app = crate::open_latest(&mut run).expect("a transaction");
+    assert_eq!(app.tx().unwrap().status, Status::Failed, "opened a passing transaction");
+}
+
+#[test]
+fn a_failing_suite_is_never_reported_as_passing() {
+    let program = "2dMxE4PyZtESZXUzKktvUUUd27WoYyhs1Pb6L3aPYGf5";
+    let outputs = [
+        "  1 passing\n  1 failing\n  1) tracks the balance:\n  AssertionError: expected 5 to equal 6".to_string(),
+        format!("Program {program} invoke [1]\nProgram {program} failed: custom program error: 0x1772"),
+    ];
+    for (index, output) in outputs.iter().enumerate() {
+        let home = std::env::temp_dir().join(format!("panic-suite-{}-{index}", std::process::id()));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_failing_suite_in_its_own_home", "--ignored", "--nocapture"])
+            .env("HOME", &home)
+            .env("SUITE_PRINTS", output)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let said = String::from_utf8_lossy(&child.stdout) + String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{output}\n---\n{said}"
+        );
+    }
+}
