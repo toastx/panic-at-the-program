@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::rpc::{accounts_info_sparse, minimum_balance};
 use super::{Status, base64_decode, parse, parse_account};
@@ -60,11 +60,15 @@ fn runs(cluster: &str) -> serde_json::Map<String, Value> {
     }
 }
 
-/// Adds a run of failed transactions, by test name, under the next run number,
-/// which it returns. Each is then loaded by the key `<run>/<test>`.
+/// Adds a run of transactions, by test name, under the next run number, which
+/// it returns. Each is then loaded by the key `<run>/<test>`. Older runs keep
+/// only their failures, so the file does not grow with every passing test.
 pub fn store_run(cluster: &str, cases: serde_json::Map<String, Value>) -> io::Result<u64> {
     let mut all = runs(cluster);
     let run = all.keys().filter_map(|run| run.parse::<u64>().ok()).max().unwrap_or(0) + 1;
+    for older in all.values_mut().filter_map(Value::as_object_mut) {
+        older.retain(|_, tx| !tx["result"]["meta"]["err"].is_null());
+    }
     all.insert(run.to_string(), Value::Object(cases));
     store(cluster, RUNS, &Value::Object(all))?;
     Ok(run)
@@ -135,8 +139,27 @@ pub fn entries(cluster: &str) -> Vec<Entry> {
     entries
 }
 
+/// Answers `load` with `value` for the rest of the session, ahead of the disk.
+pub fn remember(cluster: &str, key: &str, value: Value) {
+    MEMORY.with(|memory| memory.borrow_mut().insert(format!("{cluster}/{key}"), value));
+}
+
+/// Remembers an account as the RPC returns it. None: it does not exist.
+pub fn remember_account(cluster: &str, pubkey: &str, account: Option<Value>) {
+    let state = account.as_ref().map(account_state);
+    STATES.with(|states| states.borrow_mut().insert(format!("{cluster}/{pubkey}"), state));
+    remember(
+        cluster,
+        &format!("account-{pubkey}"),
+        json!({"result": {"value": account}}),
+    );
+}
+
 /// A cached response. `<run>/<test>` keys are read out of the runs file.
 pub fn load(cluster: &str, key: &str) -> Option<Value> {
+    if let Some(value) = MEMORY.with(|memory| memory.borrow().get(&format!("{cluster}/{key}")).cloned()) {
+        return Some(value);
+    }
     match key.split_once('/') {
         Some((run, test)) => runs(cluster).get(run)?.get(test).cloned(),
         None => load_file(cluster, key),
@@ -168,7 +191,20 @@ pub struct AccountState {
     pub data: Vec<u8>,
 }
 
+fn account_state(account: &Value) -> AccountState {
+    AccountState {
+        owner: account["owner"].as_str().unwrap_or_default().to_string(),
+        lamports: account["lamports"].as_u64().unwrap_or(0),
+        data: account
+            .pointer("/data/0")
+            .and_then(Value::as_str)
+            .map(base64_decode)
+            .unwrap_or_default(),
+    }
+}
+
 thread_local! {
+    static MEMORY: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static STATES: RefCell<HashMap<String, Option<AccountState>>> = RefCell::new(HashMap::new());
     static RENT: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
 }
@@ -182,20 +218,11 @@ pub fn account_states(cluster: &str, keys: &[String]) -> HashMap<String, Account
         .cloned()
         .collect();
     if !missing.is_empty() {
-        let fetched = accounts_info_sparse(cluster, &missing).unwrap_or_default();
+        let fetched = accounts_info_sparse(cluster, &missing, "confirmed").unwrap_or_default();
         STATES.with(|cache| {
             let mut cache = cache.borrow_mut();
             for (key, account) in missing.iter().zip(fetched) {
-                let state = account.as_ref().map(|account| AccountState {
-                    owner: account["owner"].as_str().unwrap_or_default().to_string(),
-                    lamports: account["lamports"].as_u64().unwrap_or(0),
-                    data: account
-                        .pointer("/data/0")
-                        .and_then(Value::as_str)
-                        .map(base64_decode)
-                        .unwrap_or_default(),
-                });
-                cache.insert(format!("{cluster}/{key}"), state);
+                cache.insert(format!("{cluster}/{key}"), account.as_ref().map(account_state));
             }
         });
     }

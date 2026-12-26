@@ -105,7 +105,7 @@ impl Tx {
     }
 }
 
-fn account_roles(result: &Value) -> Vec<Account> {
+pub(crate) fn account_roles(result: &Value) -> Vec<Account> {
     let str_list = |v: Option<&Value>| -> Vec<String> {
         v.and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())

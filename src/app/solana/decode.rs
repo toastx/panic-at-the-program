@@ -164,7 +164,7 @@ pub fn bs58_encode(bytes: &[u8]) -> String {
     let leading = bytes.iter().take_while(|b| **b == 0).count();
     let mut out = "1".repeat(leading);
     out.extend(digits.iter().rev().map(|d| BS58[*d as usize] as char));
-    if out.is_empty() { "1".to_string() } else { out }
+    out
 }
 
 pub fn bs58_decode(input: &str) -> Vec<u8> {
@@ -341,4 +341,14 @@ pub fn hex_dump(data: &[u8], offset: usize, rows: usize) -> Vec<(String, String,
             (format!("{:08x}", (offset + row) * 16), hex, ascii)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base58_keeps_empty_and_zero_bytes() {
+        for bytes in [&[][..], &[0], &[0, 0, 7], &[255; 32]] {
+            assert_eq!(super::bs58_decode(&super::bs58_encode(bytes)), bytes);
+        }
+    }
 }
