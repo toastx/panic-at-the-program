@@ -17,6 +17,7 @@ use crate::app::validate::FindingKind;
 pub enum LogId {
     AccountConstraint,
     AccountInUse,
+    AmountsBefore,
     AnchorUserRange,
     ClassInferred,
     CuExceeded,
@@ -40,6 +41,7 @@ impl LogId {
         match self {
             Self::AccountConstraint => "account.constraint",
             Self::AccountInUse => "account.in_use",
+            Self::AmountsBefore => "amounts.before",
             Self::AnchorUserRange => "anchor.user_range",
             Self::ClassInferred => "class.inferred",
             Self::CuExceeded => "cu.exceeded",

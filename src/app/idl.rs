@@ -896,4 +896,5 @@ pub fn enrich(tx: &mut solana::Tx) {
     super::diagnose::add_findings(failure, node, &findings);
     super::diagnose::add_findings(failure, top, &caller);
     tx.findings = findings.into_iter().chain(caller).collect();
+    super::diagnose::add_amounts(tx);
 }
