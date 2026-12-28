@@ -3490,3 +3490,20 @@ fn a_rent_error_names_the_account_and_its_minimum() {
         "{copied}"
     );
 }
+
+#[test]
+fn a_logged_owner_still_picks_out_the_account_that_has_it() {
+    let logged = [
+        format!("Left: {}", solana::TOKEN_2022),
+        format!("Right: {}", solana::TOKEN),
+    ];
+    let mut value = rejected("redeem", &[1], [1, 2, 3], 0, &logged.each_ref().map(String::as_str));
+    value["result"]["meta"]["err"] = json!({"InstructionError": [0, "IllegalOwner"]});
+    let tx = ai::analyze("t", "tests", &value);
+    let owners = tx
+        .findings
+        .iter()
+        .filter(|f| f.kind == validate::FindingKind::WrongOwner);
+    let blamed: Vec<&str> = owners.map(|finding| finding.role.as_str()).collect();
+    assert_eq!(blamed, ["user_tokens"]);
+}
