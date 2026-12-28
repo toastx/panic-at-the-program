@@ -1,8 +1,8 @@
 //! The `AnchorError` lines Anchor logs, and the `Left:`/`Right:` pair after a
-//! failed `require_eq!`.
+//! failed comparison.
 
 /// What one `AnchorError` log line, and the `Left:`/`Right:` pair after a
-/// failed `require_eq!`, say about the failure.
+/// failed comparison, say about the failure.
 #[derive(Default)]
 pub struct Log {
     pub name: Option<String>,
@@ -10,13 +10,14 @@ pub struct Log {
     pub message: Option<String>,
     pub account: Option<String>,
     pub source: Option<String>,
-    pub expected: Option<String>,
-    pub actual: Option<String>,
+    /// The two sides, left then right. Anchor logs them the same way whichever
+    /// comparison failed.
+    pub compared: Option<(String, String)>,
 }
 
 /// One side of a failed comparison. Anchor logs a plain value inline,
 /// `Left: 5`, but a pubkey on the line after a bare `Left:`.
-fn compared(inline: &str, next: Option<&&str>) -> Option<String> {
+fn side(inline: &str, next: Option<&&str>) -> Option<String> {
     let inline = inline.trim();
     if inline.is_empty() {
         next.map(|next| next.trim().to_string())
@@ -33,6 +34,7 @@ fn field(line: &str, key: &str) -> Option<String> {
 
 pub fn log(logs: &[String]) -> Log {
     let mut parsed = Log::default();
+    let mut left = None;
     let mut lines = logs
         .iter()
         .filter_map(|line| line.strip_prefix("Program log: "))
@@ -55,11 +57,11 @@ pub fn log(logs: &[String]) -> Log {
             continue;
         }
         if let Some(inline) = line.strip_prefix("Left:") {
-            parsed.actual = compared(inline, lines.peek());
+            left = side(inline, lines.peek());
             continue;
         }
         if let Some(inline) = line.strip_prefix("Right:") {
-            parsed.expected = compared(inline, lines.peek());
+            parsed.compared = left.take().zip(side(inline, lines.peek()));
             continue;
         }
         if let Some(message) = line.strip_prefix("Error: ") {

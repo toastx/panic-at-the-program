@@ -1641,7 +1641,7 @@ fn diagnostic_span(tx: &Tx, failure: &Failure) -> Vec<Line<'static>> {
 }
 
 /// One note as its `= note:` / `= help:` / `= fix:` line, plus a line each for
-/// any expected and actual value.
+/// any row of its text and any expected and actual value.
 ///
 /// Values go on their own lines: a 44-character pubkey appended to a note would
 /// wrap mid-key, and a wrapped key cannot be copied in one piece.
@@ -1657,16 +1657,16 @@ fn diagnostic_note(note: &crate::app::diagnose::Note) -> Vec<Line<'static>> {
     if inferred {
         spans.push(Span::styled("maybe — ", Style::new().fg(theme().muted).italic()));
     }
-    spans.push(Span::styled(
-        note.text.clone(),
-        if inferred {
-            muted()
-        } else {
-            Style::new().fg(theme().dim)
-        },
-    ));
+    let style = if inferred {
+        muted()
+    } else {
+        Style::new().fg(theme().dim)
+    };
+    let mut text = note.text.lines();
+    spans.push(Span::styled(text.next().unwrap_or_default().to_string(), style));
 
     let mut lines = vec![Line::from(spans)];
+    lines.extend(text.map(|row| Line::styled(format!("           {row}"), style)));
     for (label, value, color) in [
         ("expected", note.expected.as_ref(), theme().ok),
         ("actual  ", note.actual.as_ref(), theme().bad),

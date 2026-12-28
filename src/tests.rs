@@ -835,13 +835,13 @@ fn anchor_logs_yield_account_source_and_expected_values() {
     assert_eq!(parsed.name.as_deref(), Some("ConstraintSeeds"));
     assert_eq!(parsed.number, Some(2006));
     assert_eq!(parsed.message.as_deref(), Some("A seeds constraint was violated"));
+    let pair = |left: &str, right: &str| Some((left.to_string(), right.to_string()));
     assert_eq!(
-        parsed.actual.as_deref(),
-        Some("3sPq1aBxGv2kkR7ZLczdKJ2w7xkGk4trQJcM3pQWvNnT")
-    );
-    assert_eq!(
-        parsed.expected.as_deref(),
-        Some("7xKX9mPaRvQw1bNcTzWd4rYfG6hJ8uL2sE5vA3dC9kFq")
+        parsed.compared,
+        pair(
+            "3sPq1aBxGv2kkR7ZLczdKJ2w7xkGk4trQJcM3pQWvNnT",
+            "7xKX9mPaRvQw1bNcTzWd4rYfG6hJ8uL2sE5vA3dC9kFq"
+        )
     );
 
     // `require_eq!` on plain values logs them inline instead.
@@ -849,8 +849,7 @@ fn anchor_logs_yield_account_source_and_expected_values() {
         .map(String::from)
         .to_vec();
     let parsed = anchor::log(&inline);
-    assert_eq!(parsed.actual.as_deref(), Some("5"));
-    assert_eq!(parsed.expected.as_deref(), Some("7"));
+    assert_eq!(parsed.compared, pair("5", "7"));
 
     let thrown = ["Program log: AnchorError thrown in programs/vault/src/lib.rs:88. Error Code: Unauthorized. Error Number: 6000. Error Message: not the owner."]
         .map(String::from)
@@ -3191,4 +3190,51 @@ fn an_idl_array_without_a_type_is_unknown() {
     }]}));
     let unknown = idl::Type::Array(Box::new(idl::Type::Unknown), 0);
     assert_eq!(program.instructions[0].args[0].ty, unknown);
+}
+
+/// A pasted log of a program rejecting a pair of values.
+fn rejected_pair(code: u32, left: &str, right: &str) -> solana::Tx {
+    let text = format!(
+        "Program Vau1t11111111111111111111111111111111111 invoke [1]\n\
+         Program log: AnchorError thrown in programs/vault/src/lib.rs:9. Error Code: Named. Error Number: {code}. Error Message: no.\n\
+         Program log: Left: {left}\nProgram log: Right: {right}\n\
+         Program Vau1t11111111111111111111111111111111111 failed: custom program error: {code:#x}"
+    );
+    ai::read("tests", &text).unwrap()
+}
+
+/// The diagnosis as copied for an AI, and as the overview draws it.
+fn shown(tx: solana::Tx) -> (String, String) {
+    let copied = ai::markdown(&tx);
+    let mut app = App::new(tx.cluster.clone());
+    app.tx = Some(tx);
+    app.kind = solana::Kind::Tx;
+    app.goto(Screen::Overview);
+    (copied, render(&mut app, 130, 40))
+}
+
+#[test]
+fn only_an_equality_check_has_an_expected_side() {
+    // The program's own error, and Anchor's `require_gte!` without one.
+    for code in [6001, 2506] {
+        let (copied, screen) = shown(rejected_pair(code, "75", "76"));
+        let rows = "- fix: the program compared two values and rejected them\n  left   75\n  right  76\n";
+        assert!(copied.contains(rows), "{copied}");
+        for row in [
+            "= fix:  the program compared two values and rejected them",
+            "           left   75 ",
+            "           right  76 ",
+        ] {
+            assert!(screen.contains(row), "missing {row:?} in\n{screen}");
+        }
+        assert!(!screen.contains("expected"), "{screen}");
+    }
+    // `require_gt!` rejects equal values, so they are worth showing.
+    let (copied, _) = shown(rejected_pair(6001, "7", "7"));
+    assert!(copied.contains("\n  left   7\n  right  7\n"), "{copied}");
+
+    let (copied, screen) = shown(rejected_pair(2006, "253", "254"));
+    assert!(copied.contains("differs from the one passed — expected `254`, got `253`"));
+    assert!(screen.contains("           expected 254"), "{screen}");
+    assert!(screen.contains("           actual   253"), "{screen}");
 }
