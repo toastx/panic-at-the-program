@@ -49,6 +49,9 @@ pub struct Tx {
     pub cu: u32,
     pub cu_limit: u32,
     pub fee: u64,
+    /// What the message costs to send, which nothing reports for one refused
+    /// over it. None when that depends on a compute limit it does not set.
+    pub fee_due: Option<u64>,
     pub status: Status,
     pub error: Option<String>,
     pub failed_node: Option<usize>,
@@ -242,6 +245,32 @@ fn balance_changes(result: &Value, accounts: &[Account]) -> Vec<BalanceChange> {
     changes
 }
 
+/// What a Compute Budget instruction in the message sets, by its name.
+fn budget(instructions: &[Value], keys: &[Account], wanted: &str) -> Option<u64> {
+    instructions.iter().find_map(|entry| {
+        let program = &keys.get(entry["programIdIndex"].as_u64()? as usize)?.key;
+        let (_, fields) = decode_instruction(program, entry["data"].as_str()?).filter(|(name, _)| name == wanted)?;
+        fields.first()?.1.parse().ok()
+    })
+}
+
+/// 5000 lamports a signature, and the compute limit at its price in millionths
+/// of a lamport.
+// ponytail: signatures that precompile instructions check cost 5000 each too,
+// and are left out. Count them if someone's fee comes out low.
+fn fee_due(instructions: &[Value], keys: &[Account]) -> Option<u64> {
+    const MAX_LIMIT: u64 = 1_400_000;
+    let signatures = 5000 * keys.iter().filter(|key| key.signer).count() as u64;
+    let priority = match budget(instructions, keys, "SetComputeUnitPrice") {
+        None | Some(0) => 0,
+        Some(price) => {
+            let limit = budget(instructions, keys, "SetComputeUnitLimit")?.min(MAX_LIMIT);
+            (u128::from(price) * u128::from(limit)).div_ceil(1_000_000)
+        }
+    };
+    signatures.checked_add(priority.try_into().ok()?)
+}
+
 pub fn parse(signature: &str, cluster: &str, value: &Value) -> Tx {
     let result = &value["result"];
     let keys = account_roles(result);
@@ -391,13 +420,7 @@ pub fn parse(signature: &str, cluster: &str, value: &Value) -> Tx {
     let cu = result["meta"]["computeUnitsConsumed"].as_u64().unwrap_or(0) as u32;
     // A requested limit is the transaction's; a frame's budget is only what
     // was left when it started.
-    let requested = nodes
-        .iter()
-        .filter(|node| node.depth == 0 && node.program == "ComputeBudget111111111111111111111111111111")
-        .find_map(|node| match decode_instruction(&node.program, &node.data)? {
-            (name, fields) if name == "SetComputeUnitLimit" => fields.first()?.1.parse().ok(),
-            _ => None,
-        });
+    let requested = budget(top, &keys, "SetComputeUnitLimit").and_then(|limit| limit.try_into().ok());
     let cu_limit = requested.unwrap_or(if cu_limit == 0 { 200_000 } else { cu_limit });
     let failure = crate::app::diagnose::failure(&result["meta"]["err"], &nodes, &logs, cu, cu_limit);
     let failed_node = failed_node.or_else(|| failure.as_ref().and_then(|f| f.node));
@@ -408,6 +431,7 @@ pub fn parse(signature: &str, cluster: &str, value: &Value) -> Tx {
         cu,
         cu_limit,
         fee: result["meta"]["fee"].as_u64().unwrap_or(0),
+        fee_due: fee_due(top, &keys),
         slot: result["slot"].as_u64().unwrap_or(0),
         status: if error.is_some() { Status::Failed } else { Status::Ok },
         error,

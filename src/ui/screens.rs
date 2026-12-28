@@ -227,7 +227,6 @@ fn overview(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
 
-    let path = tx.failure_path();
     let mut movers: Vec<&crate::app::solana::BalanceChange> =
         tx.balances.iter().filter(|b| b.before != b.after).collect();
     movers.sort_by(|a, b| (b.after - b.before).abs().total_cmp(&(a.after - a.before).abs()));
@@ -235,7 +234,6 @@ fn overview(f: &mut Frame, area: Rect, app: &mut App) {
     let diag = tx
         .failure
         .as_ref()
-        .filter(|_| !path.is_empty())
         .map(|failure| diagnostic_panel(tx, failure, area.width.saturating_sub(4)));
     let movers_height = if movers.is_empty() { 0 } else { movers.len() as u16 + 3 };
     // ponytail: a diagnosis taller than the screen is clipped here rather than
@@ -1641,7 +1639,7 @@ fn diagnostic_span(tx: &Tx, failure: &Failure) -> Vec<Line<'static>> {
 }
 
 /// One note as its `= note:` / `= help:` / `= fix:` line, plus a line each for
-/// any expected and actual value.
+/// any row of its text and any expected and actual value.
 ///
 /// Values go on their own lines: a 44-character pubkey appended to a note would
 /// wrap mid-key, and a wrapped key cannot be copied in one piece.
@@ -1657,16 +1655,16 @@ fn diagnostic_note(note: &crate::app::diagnose::Note) -> Vec<Line<'static>> {
     if inferred {
         spans.push(Span::styled("maybe — ", Style::new().fg(theme().muted).italic()));
     }
-    spans.push(Span::styled(
-        note.text.clone(),
-        if inferred {
-            muted()
-        } else {
-            Style::new().fg(theme().dim)
-        },
-    ));
+    let style = if inferred {
+        muted()
+    } else {
+        Style::new().fg(theme().dim)
+    };
+    let mut text = note.text.lines();
+    spans.push(Span::styled(text.next().unwrap_or_default().to_string(), style));
 
     let mut lines = vec![Line::from(spans)];
+    lines.extend(text.map(|row| Line::styled(format!("           {row}"), style)));
     for (label, value, color) in [
         ("expected", note.expected.as_ref(), theme().ok),
         ("actual  ", note.actual.as_ref(), theme().bad),

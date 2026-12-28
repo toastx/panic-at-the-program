@@ -835,13 +835,13 @@ fn anchor_logs_yield_account_source_and_expected_values() {
     assert_eq!(parsed.name.as_deref(), Some("ConstraintSeeds"));
     assert_eq!(parsed.number, Some(2006));
     assert_eq!(parsed.message.as_deref(), Some("A seeds constraint was violated"));
+    let pair = |left: &str, right: &str| Some((left.to_string(), right.to_string()));
     assert_eq!(
-        parsed.actual.as_deref(),
-        Some("3sPq1aBxGv2kkR7ZLczdKJ2w7xkGk4trQJcM3pQWvNnT")
-    );
-    assert_eq!(
-        parsed.expected.as_deref(),
-        Some("7xKX9mPaRvQw1bNcTzWd4rYfG6hJ8uL2sE5vA3dC9kFq")
+        parsed.compared,
+        pair(
+            "3sPq1aBxGv2kkR7ZLczdKJ2w7xkGk4trQJcM3pQWvNnT",
+            "7xKX9mPaRvQw1bNcTzWd4rYfG6hJ8uL2sE5vA3dC9kFq"
+        )
     );
 
     // `require_eq!` on plain values logs them inline instead.
@@ -849,8 +849,7 @@ fn anchor_logs_yield_account_source_and_expected_values() {
         .map(String::from)
         .to_vec();
     let parsed = anchor::log(&inline);
-    assert_eq!(parsed.actual.as_deref(), Some("5"));
-    assert_eq!(parsed.expected.as_deref(), Some("7"));
+    assert_eq!(parsed.compared, pair("5", "7"));
 
     let thrown = ["Program log: AnchorError thrown in programs/vault/src/lib.rs:88. Error Code: Unauthorized. Error Number: 6000. Error Message: not the owner."]
         .map(String::from)
@@ -3191,4 +3190,320 @@ fn an_idl_array_without_a_type_is_unknown() {
     }]}));
     let unknown = idl::Type::Array(Box::new(idl::Type::Unknown), 0);
     assert_eq!(program.instructions[0].args[0].ty, unknown);
+}
+
+/// A pasted log of a program rejecting a pair of values.
+fn rejected_pair(code: u32, left: &str, right: &str) -> solana::Tx {
+    let text = format!(
+        "Program Vau1t11111111111111111111111111111111111 invoke [1]\n\
+         Program log: AnchorError thrown in programs/vault/src/lib.rs:9. Error Code: Named. Error Number: {code}. Error Message: no.\n\
+         Program log: Left: {left}\nProgram log: Right: {right}\n\
+         Program Vau1t11111111111111111111111111111111111 failed: custom program error: {code:#x}"
+    );
+    ai::read("tests", &text).unwrap()
+}
+
+/// The diagnosis as copied for an AI, and as the overview draws it.
+fn shown(tx: solana::Tx) -> (String, String) {
+    let copied = ai::markdown(&tx);
+    let mut app = App::new(tx.cluster.clone());
+    app.tx = Some(tx);
+    app.kind = solana::Kind::Tx;
+    app.goto(Screen::Overview);
+    (copied, render(&mut app, 130, 40))
+}
+
+#[test]
+fn only_an_equality_check_has_an_expected_side() {
+    // The program's own error, and Anchor's `require_gte!` without one.
+    for code in [6001, 2506] {
+        let (copied, screen) = shown(rejected_pair(code, "75", "76"));
+        let rows = "- fix: the program compared two values and rejected them\n  left   75\n  right  76\n";
+        assert!(copied.contains(rows), "{copied}");
+        for row in [
+            "= fix:  the program compared two values and rejected them",
+            "           left   75 ",
+            "           right  76 ",
+        ] {
+            assert!(screen.contains(row), "missing {row:?} in\n{screen}");
+        }
+        assert!(!screen.contains("expected"), "{screen}");
+    }
+    // `require_gt!` rejects equal values, so they are worth showing.
+    let (copied, _) = shown(rejected_pair(6001, "7", "7"));
+    assert!(copied.contains("\n  left   7\n  right  7\n"), "{copied}");
+
+    let (copied, screen) = shown(rejected_pair(2006, "253", "254"));
+    assert!(copied.contains("differs from the one passed — expected `254`, got `253`"));
+    assert!(screen.contains("           expected 254"), "{screen}");
+    assert!(screen.contains("           actual   253"), "{screen}");
+}
+
+/// The key of account `n` in [`rejected`].
+fn numbered(n: u8) -> String {
+    solana::bs58_encode(&[n; 32])
+}
+
+/// Shows accounts as the ones a transaction on `tests` ran against.
+fn show(accounts: &[(String, Value)]) {
+    solana::show_accounts(("tests".to_string(), accounts.iter().cloned().collect()));
+}
+
+fn held_account(owner: &str, lamports: u64, data: &[u8]) -> Value {
+    json!({"owner": owner, "lamports": lamports, "executable": false, "data": [solana::base64_encode(data), "base64"]})
+}
+
+/// What a program says when `redeem` or `swap` rejects `args`. The accounts are
+/// the owner, a mint, then the token accounts `collateral`, `pool` and
+/// `user_tokens` with these balances.
+fn rejected(call: &str, args: &[u64], balances: [u64; 3], code: u32, logged: &[&str]) -> Value {
+    let program = numbered(9);
+    let amount = |name: &str| json!({"name": name, "type": "u64"});
+    let named = ["owner", "mint", "collateral", "pool", "user_tokens"].map(|name| json!({"name": name}));
+    solana::remember(
+        "tests",
+        &format!("idl-{program}"),
+        json!({
+            "address": program,
+            "instructions": [
+                {"name": "redeem", "discriminator": [1], "accounts": named, "args": [amount("amount")]},
+                {"name": "swap", "discriminator": [2], "accounts": named, "args": [amount("amount_in"), amount("min_out")]},
+            ],
+            "errors": [{"code": 6000, "name": "Rejected", "msg": "no"}, {"code": 6002, "name": "NotEnoughLiquidity", "msg": "no"}],
+        }),
+    );
+    let mut accounts = vec![
+        (numbered(1), held_account(solana::SYSTEM, 1_000_000_000, &[])),
+        (numbered(2), held_account(solana::TOKEN, 1_461_600, &[0; 82])),
+    ];
+    for (key, balance) in (3..).zip(balances) {
+        // The last is a Token-2022 account, longer than the plain ones.
+        let mut data = vec![0; if key == 5 { 170 } else { 165 }];
+        data[64..72].copy_from_slice(&balance.to_le_bytes());
+        let owner = if key == 5 { solana::TOKEN_2022 } else { solana::TOKEN };
+        if key == 5 {
+            data[165] = 2;
+        }
+        accounts.push((numbered(key), held_account(owner, 2_100_000, &data)));
+    }
+    accounts.push((program.clone(), Value::Null));
+    show(&accounts);
+
+    let mut data = vec![if call == "redeem" { 1 } else { 2 }];
+    data.extend(args.iter().flat_map(|arg| arg.to_le_bytes()));
+    let mut logs = vec![format!("Program {program} invoke [1]")];
+    logs.extend(logged.iter().map(|line| format!("Program log: {line}")));
+    logs.push(format!("Program {program} failed: custom program error: {code:#x}"));
+    let keys: Vec<String> = accounts.into_iter().map(|(key, _)| key).collect();
+    json!({"result": {
+        "meta": {"err": {"InstructionError": [0, {"Custom": code}]}, "logMessages": logs},
+        "transaction": {"message": {
+            "header": {"numRequiredSignatures": 1, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 2},
+            "accountKeys": keys,
+            "instructions": [{"programIdIndex": 5, "accounts": [0, 1, 2, 3, 4], "data": solana::bs58_encode(&data)}],
+        }},
+    }})
+}
+
+#[test]
+fn a_logged_pair_is_named_when_one_balance_and_one_argument_fit() {
+    let see = |value: &Value| shown(ai::analyze("t", "tests", value));
+    let (copied, screen) = see(&rejected(
+        "redeem",
+        &[500],
+        [100, 425, 75],
+        6002,
+        &["Left: 425", "Right: 500"],
+    ));
+    let named = "pool holds 425 but redeem asks for 500, short by 75";
+    assert!(copied.contains(&format!("- fix: {named}\n")), "{copied}");
+    assert!(screen.contains(&format!("= fix:  {named} ")), "{screen}");
+    assert!(!screen.contains("left"), "{screen}");
+
+    // Written the other way round, and not short.
+    let (copied, _) = see(&rejected(
+        "redeem",
+        &[300],
+        [100, 500, 75],
+        6000,
+        &["Left: 300", "Right: 500"],
+    ));
+    assert!(
+        copied.contains("- fix: pool holds 500 and redeem asks for 300\n"),
+        "{copied}"
+    );
+
+    for (why, call, args, balances, left, right) in [
+        ("76 is no argument", "redeem", &[1][..], [100, 425, 75], 75, 76),
+        ("two accounts hold 425", "redeem", &[500], [425, 425, 75], 425, 500),
+        (
+            "either could be the balance",
+            "swap",
+            &[500, 425],
+            [425, 500, 75],
+            425,
+            500,
+        ),
+        ("the sides are equal", "redeem", &[425], [100, 425, 75], 425, 425),
+    ] {
+        let logged = [format!("Left: {left}"), format!("Right: {right}")];
+        let (copied, _) = see(&rejected(
+            call,
+            args,
+            balances,
+            6000,
+            &logged.each_ref().map(String::as_str),
+        ));
+        assert!(
+            copied.contains(&format!("\n  left   {left}\n  right  {right}\n")),
+            "{why}: {copied}"
+        );
+        assert!(!copied.contains("asks for"), "{why}: {copied}");
+    }
+}
+
+#[test]
+fn an_error_without_values_lists_the_amounts() {
+    let see = |value: &Value| shown(ai::analyze("t", "tests", value));
+    let (copied, screen) = see(&rejected("redeem", &[101], [100, 425, 175], 6000, &[]));
+    let rows = [
+        "the amounts before it ran",
+        "redeem        amount  = 101",
+        "collateral    balance = 100  likely short",
+        "pool          balance = 425",
+        "user_tokens   balance = 175",
+    ];
+    assert!(copied.contains(&format!("- note: {}\n", rows.join("\n  "))), "{copied}");
+    assert!(screen.contains("= note: the amounts before it ran"), "{screen}");
+    for row in &rows[1..] {
+        assert!(
+            screen.contains(&format!("           {row} ")),
+            "missing {row:?} in\n{screen}"
+        );
+    }
+
+    // Two are below it, or two arguments to be below: no verdict.
+    let (copied, _) = see(&rejected("redeem", &[101], [100, 425, 75], 6002, &[]));
+    assert!(copied.contains("  collateral    balance = 100\n"), "{copied}");
+    let (copied, _) = see(&rejected("swap", &[101, 1], [100, 425, 175], 6000, &[]));
+    assert!(
+        copied.contains("  swap          amount_in = 101\n  swap          min_out   = 1\n"),
+        "{copied}"
+    );
+    assert!(!copied.contains("likely short"), "{copied}");
+}
+
+#[test]
+fn a_landed_transaction_gets_no_amounts_from_accounts_as_they_are_now() {
+    let mut value = rejected("redeem", &[101], [100, 425, 175], 6000, &[]);
+    value["result"]["meta"]["preBalances"] = json!([1_000_000_000, 0, 0, 0, 0, 0]);
+    let report = |value: &Value| ai::markdown(&ai::analyze("t", "tests", value));
+    assert!(report(&value).contains("the amounts before it ran"), "recorded");
+
+    // Not this transaction's recording, which would have the program too.
+    let (cluster, mut accounts) = solana::show_accounts(Default::default());
+    accounts.as_object_mut().unwrap().remove(&numbered(9));
+    solana::show_accounts((cluster, accounts));
+    assert!(!report(&value).contains("the amounts before it ran"));
+}
+
+/// A transaction the runtime refused, so it has no logs: `signers` of the
+/// accounts sign, and Compute Budget gets these instructions.
+fn refused(err: Value, signers: usize, accounts: &[(String, Value)], budget: &[Vec<u8>]) -> solana::Tx {
+    show(accounts);
+    let mut keys: Vec<&str> = accounts.iter().map(|(key, _)| key.as_str()).collect();
+    keys.push("ComputeBudget111111111111111111111111111111");
+    let program = keys.len() - 1;
+    let instructions: Vec<Value> = budget
+        .iter()
+        .map(|data| json!({"programIdIndex": program, "accounts": [], "data": solana::bs58_encode(data)}))
+        .collect();
+    let value = json!({"result": {
+        "meta": {"err": err, "logMessages": []},
+        "transaction": {"message": {
+            "header": {"numRequiredSignatures": signers, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 1},
+            "accountKeys": keys,
+            "instructions": instructions,
+        }},
+    }});
+    ai::analyze("t", "tests", &value)
+}
+
+#[test]
+fn a_fee_the_payer_cannot_cover_is_worked_out() {
+    let fee = |signers: usize, held: u64, budget: &[Vec<u8>]| {
+        let accounts = [1, 2].map(|n| (numbered(n), held_account(solana::SYSTEM, held, &[])));
+        shown(refused(json!("InsufficientFundsForFee"), signers, &accounts, budget))
+    };
+    let (copied, screen) = fee(2, 1000, &[]);
+    let short = "the fee payer holds 0.000001000 SOL but the fee is 0.000010000 SOL, short by 0.000009000 SOL";
+    assert!(copied.contains(&format!("- help: {short}\n")), "{copied}");
+    assert!(screen.contains("DIAGNOSIS"), "{screen}");
+    assert!(screen.contains(&format!("= help: {short} ")), "{screen}");
+
+    let price = [&[3][..], &10_001u64.to_le_bytes()].concat();
+    let limit = [&[2][..], &300_000u32.to_le_bytes()].concat();
+    // 300 000 units at 10 001 millionths of a lamport is 3000.3, and rounds up.
+    let (copied, _) = fee(1, 1000, &[limit, price.clone()]);
+    assert!(
+        copied.contains("the fee is 0.000008001 SOL, short by 0.000007001 SOL"),
+        "{copied}"
+    );
+
+    let (copied, _) = fee(1, 1000, &[price]);
+    assert!(
+        copied.contains("- help: the fee payer holds 0.000001000 SOL, which does not cover the fee\n"),
+        "{copied}"
+    );
+}
+
+#[test]
+fn a_rent_error_names_the_account_and_its_minimum() {
+    let new = numbered(2);
+    let accounts = [
+        (numbered(1), held_account(solana::SYSTEM, 5_000_000, &[])),
+        (new.clone(), Value::Null),
+        (numbered(3), held_account(solana::TOKEN, 2_039_280, &[0; 165])),
+    ];
+    let rent = |index: usize| {
+        let err = json!({"InsufficientFundsForRent": {"account_index": index}});
+        shown(refused(err, 1, &accounts, &[]))
+    };
+    let (copied, screen) = rent(1);
+    let told = format!(
+        "account #1 ({}) held 0.000000000 SOL before, and must end with at least 0.000890880 SOL, the minimum for 0 bytes, or with nothing",
+        crate::ui::widgets::short(&new)
+    );
+    assert!(copied.contains(&format!("- help: {told}\n")), "{copied}");
+    assert!(copied.contains("error[runtime.InsufficientFundsForRent]"), "{copied}");
+    assert!(screen.contains("DIAGNOSIS"), "{screen}");
+    assert!(screen.contains("held 0.000000000 SOL before"), "{screen}");
+
+    let (copied, _) = rent(0);
+    assert!(
+        copied.contains("- help: the fee payer held 0.005000000 SOL before"),
+        "{copied}"
+    );
+    let (copied, _) = rent(2);
+    assert!(
+        copied.contains("at least 0.002039280 SOL, the minimum for 165 bytes"),
+        "{copied}"
+    );
+}
+
+#[test]
+fn a_logged_owner_still_picks_out_the_account_that_has_it() {
+    let logged = [
+        format!("Left: {}", solana::TOKEN_2022),
+        format!("Right: {}", solana::TOKEN),
+    ];
+    let mut value = rejected("redeem", &[1], [1, 2, 3], 0, &logged.each_ref().map(String::as_str));
+    value["result"]["meta"]["err"] = json!({"InstructionError": [0, "IllegalOwner"]});
+    let tx = ai::analyze("t", "tests", &value);
+    let owners = tx
+        .findings
+        .iter()
+        .filter(|f| f.kind == validate::FindingKind::WrongOwner);
+    let blamed: Vec<&str> = owners.map(|finding| finding.role.as_str()).collect();
+    assert_eq!(blamed, ["user_tokens"]);
 }

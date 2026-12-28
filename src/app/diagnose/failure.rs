@@ -32,20 +32,33 @@ fn unsigned_accounts(node: &Node) -> Option<String> {
     (!missing.is_empty()).then(|| missing.join(", "))
 }
 
+/// Whether this is one of Anchor's own equality checks, whose right side is the
+/// value the program expected. Its other comparisons are `require_neq!`,
+/// `require_keys_neq!`, `require_gt!` and `require_gte!`.
+pub fn is_equality(id: &DiagnosticId) -> bool {
+    matches!(id, DiagnosticId::Anchor(code) if !(2503..=2506).contains(code))
+}
+
+/// The pair a failed comparison logged. Only an equality check says which side
+/// was wanted.
+fn compared_note(id: &DiagnosticId, left: &str, right: &str) -> Option<Note> {
+    let note = |text| Note::new(DiagnosticId::Log(LogId::ValueMismatch), Tier::Fix, text);
+    if !is_equality(id) {
+        return Some(note(format!(
+            "the program compared two values and rejected them\nleft   {left}\nright  {right}"
+        )));
+    }
+    (left != right).then(|| {
+        note("the value the program expected differs from the one passed".to_string())
+            .values(Some(right.to_string()), Some(left.to_string()))
+    })
+}
+
 /// Notes that only Anchor's own log output can supply.
-fn anchor_notes(anchor: &anchor::Log) -> Vec<Note> {
+fn anchor_notes(id: &DiagnosticId, anchor: &anchor::Log) -> Vec<Note> {
     let mut out = Vec::new();
-    if let (Some(expected), Some(actual)) = (&anchor.expected, &anchor.actual)
-        && expected != actual
-    {
-        out.push(
-            Note::new(
-                DiagnosticId::Log(LogId::ValueMismatch),
-                Tier::Fix,
-                "the value the program expected differs from the one passed".to_string(),
-            )
-            .values(Some(expected.clone()), Some(actual.clone())),
-        );
+    if let Some((left, right)) = &anchor.compared {
+        out.extend(compared_note(id, left, right));
     }
     if let Some(account) = &anchor.account {
         out.push(Note::new(
@@ -128,7 +141,7 @@ pub fn failure(err: &Value, nodes: &[Node], logs: &[String], cu: u32, cu_limit: 
         ));
     }
     notes.extend(log_notes(&code, logs_slice, cu, cu_limit));
-    notes.extend(anchor_notes(&anchor));
+    notes.extend(anchor_notes(&id, &anchor));
 
     finalize(&mut notes);
     Some(Failure {
@@ -154,13 +167,17 @@ fn named(name: &str) -> Code {
     }
 }
 
+const RENT: &str = "InsufficientFundsForRent";
+
 fn classify(err: &Value) -> Option<(Option<usize>, Code)> {
     if let Some(name) = err.as_str() {
         return Some((None, named(name)));
     }
     let (key, value) = err.as_object()?.iter().next()?;
     if key != "InstructionError" {
-        return Some((None, Code::Named(key.clone())));
+        let account = value["account_index"].as_u64().filter(|_| key == RENT);
+        let code = account.map_or_else(|| Code::Named(key.clone()), |index| Code::Rent(index as usize));
+        return Some((None, code));
     }
     let parts = value.as_array()?;
     let index = parts.first().and_then(Value::as_u64).map(|i| i as usize);
@@ -227,6 +244,7 @@ fn describe(code: &Code, program: &str) -> (DiagnosticId, String, String, Option
                 None => unknown(id, name.clone(), ""),
             }
         }
+        Code::Rent(_) => describe(&Code::Named(RENT.to_string()), program),
         Code::Other(detail) => unknown(DiagnosticId::Other, detail.clone(), ""),
     }
 }

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
-use super::diagnose::{DiagnosticId, LogId};
-use super::errors::Class;
+use super::errors::{Class, anchor};
 use super::idl;
 use super::solana::{
     self, ATA, AccountState, Node, SYSTEM, TOKEN, TOKEN_2022, Tx, bs58_decode, bs58_encode, program_name, u64_at,
@@ -73,14 +72,12 @@ pub fn check(cluster: &str, tx: &Tx, index: usize) -> Vec<Finding> {
     }
 
     let context = tx.failure.as_ref().map_or_else(Context::default, |failure| {
-        let mismatch = failure
-            .notes
-            .iter()
-            .find(|note| note.id == DiagnosticId::Log(LogId::ValueMismatch));
+        let logs = failure.node.map(|failed| &tx.logs[tx.nodes[failed].logs.clone()]);
+        let (actual, expected) = logs.and_then(|logs| anchor::log(logs).compared).unzip();
         Context {
             class: failure.class,
-            expected: mismatch.and_then(|note| note.expected.clone()),
-            actual: mismatch.and_then(|note| note.actual.clone()),
+            expected,
+            actual,
             account: failure.account.clone(),
         }
     });

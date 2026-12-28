@@ -154,7 +154,8 @@ pub fn show_accounts(accounts: Shown) -> Shown {
     SHOWN.replace(accounts)
 }
 
-fn shown(cluster: &str, pubkey: &str) -> Option<Value> {
+/// The account at `pubkey` if one is shown, null when it did not exist.
+pub fn shown(cluster: &str, pubkey: &str) -> Option<Value> {
     SHOWN.with_borrow(|(shown, accounts)| accounts.get(pubkey).filter(|_| shown == cluster).cloned())
 }
 

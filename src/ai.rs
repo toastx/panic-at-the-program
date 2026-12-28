@@ -406,7 +406,9 @@ fn diagnosis(tx: &Tx, failure: &Failure) -> Vec<String> {
             Confidence::Likely => " (inferred)",
             Confidence::Certain => "",
         };
-        format!("- {tier}: {}{}{guess}", note.text, values(note))
+        // A note's rows stay under its bullet.
+        let text = note.text.replace('\n', "\n  ");
+        format!("- {tier}: {text}{}{guess}", values(note))
     }));
     if let Some(id) = explain_id(failure) {
         out.push(String::new());

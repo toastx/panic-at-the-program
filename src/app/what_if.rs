@@ -13,7 +13,7 @@ use solana_message::{Message, VersionedMessage};
 use solana_transaction::versioned::VersionedTransaction;
 
 use super::idl::{self, Slot, Type};
-use super::solana::{self, Status, TOKEN, TOKEN_2022, Tx, base64_encode, bs58_decode, bs58_encode};
+use super::solana::{self, Status, Tx, base64_encode, bs58_decode, bs58_encode};
 
 pub const CLOCK: Address = Address::from_str_const("SysvarC1ock11111111111111111111111111111111");
 const COMPUTE_BUDGET: Address = Address::from_str_const("ComputeBudget111111111111111111111111111111");
@@ -286,16 +286,8 @@ fn overwrite(data: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), String>
     Ok(())
 }
 
-/// A token account, not a mint or a multisig. Past the plain size, Token-2022
-/// says which it is after the base layout.
 pub fn is_token(account: &Account) -> bool {
-    const MULTISIG: usize = 355;
-    [TOKEN, TOKEN_2022].contains(&account.owner.to_string().as_str())
-        && match account.data.len() {
-            165 => true,
-            MULTISIG => false,
-            _ => account.data.get(165) == Some(&2),
-        }
+    solana::is_token(&account.owner.to_string(), &account.data)
 }
 
 impl Lab {
@@ -740,6 +732,7 @@ fn message_json(message: &Message) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::app::solana::{TOKEN, TOKEN_2022};
 
     const AMOUNT: u64 = 40;
 
