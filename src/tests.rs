@@ -3406,3 +3406,87 @@ fn a_landed_transaction_gets_no_amounts_from_accounts_as_they_are_now() {
     solana::show_accounts((cluster, accounts));
     assert!(!report(&value).contains("the amounts before it ran"));
 }
+
+/// A transaction the runtime refused, so it has no logs: `signers` of the
+/// accounts sign, and Compute Budget gets these instructions.
+fn refused(err: Value, signers: usize, accounts: &[(String, Value)], budget: &[Vec<u8>]) -> solana::Tx {
+    show(accounts);
+    let mut keys: Vec<&str> = accounts.iter().map(|(key, _)| key.as_str()).collect();
+    keys.push("ComputeBudget111111111111111111111111111111");
+    let program = keys.len() - 1;
+    let instructions: Vec<Value> = budget
+        .iter()
+        .map(|data| json!({"programIdIndex": program, "accounts": [], "data": solana::bs58_encode(data)}))
+        .collect();
+    let value = json!({"result": {
+        "meta": {"err": err, "logMessages": []},
+        "transaction": {"message": {
+            "header": {"numRequiredSignatures": signers, "numReadonlySignedAccounts": 0, "numReadonlyUnsignedAccounts": 1},
+            "accountKeys": keys,
+            "instructions": instructions,
+        }},
+    }});
+    ai::analyze("t", "tests", &value)
+}
+
+#[test]
+fn a_fee_the_payer_cannot_cover_is_worked_out() {
+    let fee = |signers: usize, held: u64, budget: &[Vec<u8>]| {
+        let accounts = [1, 2].map(|n| (numbered(n), held_account(solana::SYSTEM, held, &[])));
+        shown(refused(json!("InsufficientFundsForFee"), signers, &accounts, budget))
+    };
+    let (copied, screen) = fee(2, 1000, &[]);
+    let short = "the fee payer holds 0.000001000 SOL but the fee is 0.000010000 SOL, short by 0.000009000 SOL";
+    assert!(copied.contains(&format!("- help: {short}\n")), "{copied}");
+    assert!(screen.contains("DIAGNOSIS"), "{screen}");
+    assert!(screen.contains(&format!("= help: {short} ")), "{screen}");
+
+    let price = [&[3][..], &10_001u64.to_le_bytes()].concat();
+    let limit = [&[2][..], &300_000u32.to_le_bytes()].concat();
+    // 300 000 units at 10 001 millionths of a lamport is 3000.3, and rounds up.
+    let (copied, _) = fee(1, 1000, &[limit, price.clone()]);
+    assert!(
+        copied.contains("the fee is 0.000008001 SOL, short by 0.000007001 SOL"),
+        "{copied}"
+    );
+
+    let (copied, _) = fee(1, 1000, &[price]);
+    assert!(
+        copied.contains("- help: the fee payer holds 0.000001000 SOL, which does not cover the fee\n"),
+        "{copied}"
+    );
+}
+
+#[test]
+fn a_rent_error_names_the_account_and_its_minimum() {
+    let new = numbered(2);
+    let accounts = [
+        (numbered(1), held_account(solana::SYSTEM, 5_000_000, &[])),
+        (new.clone(), Value::Null),
+        (numbered(3), held_account(solana::TOKEN, 2_039_280, &[0; 165])),
+    ];
+    let rent = |index: usize| {
+        let err = json!({"InsufficientFundsForRent": {"account_index": index}});
+        shown(refused(err, 1, &accounts, &[]))
+    };
+    let (copied, screen) = rent(1);
+    let told = format!(
+        "account #1 ({}) held 0.000000000 SOL before, and must end with at least 0.000890880 SOL, the minimum for 0 bytes, or with nothing",
+        crate::ui::widgets::short(&new)
+    );
+    assert!(copied.contains(&format!("- help: {told}\n")), "{copied}");
+    assert!(copied.contains("error[runtime.InsufficientFundsForRent]"), "{copied}");
+    assert!(screen.contains("DIAGNOSIS"), "{screen}");
+    assert!(screen.contains("held 0.000000000 SOL before"), "{screen}");
+
+    let (copied, _) = rent(0);
+    assert!(
+        copied.contains("- help: the fee payer held 0.005000000 SOL before"),
+        "{copied}"
+    );
+    let (copied, _) = rent(2);
+    assert!(
+        copied.contains("at least 0.002039280 SOL, the minimum for 165 bytes"),
+        "{copied}"
+    );
+}

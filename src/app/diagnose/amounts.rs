@@ -1,5 +1,5 @@
 //! The amounts behind a failure, by name: what the accounts held, against what
-//! the instruction asked for.
+//! the transaction asked for.
 
 use std::cmp::Ordering;
 
@@ -7,6 +7,7 @@ use super::*;
 use crate::app::errors::{Class, anchor};
 use crate::app::idl::{self, Type};
 use crate::app::solana::{self, Node, Tx, bs58_decode, u64_at};
+use crate::ui::widgets::short;
 
 /// A number and what it measures: an argument, or a token account's balance.
 struct Amount {
@@ -31,7 +32,58 @@ fn note(tx: &Tx) -> Option<Note> {
     if !tx.accounts_complete || (tx.payer.is_some() && !recorded()) {
         return None;
     }
-    instruction(tx, failure, &tx.nodes[failure.node?])
+    match &failure.code {
+        Code::Rent(account) => rent(tx, *account),
+        Code::Named(name) if name == "InsufficientFundsForFee" => fee(tx),
+        _ => instruction(tx, failure, &tx.nodes[failure.node?]),
+    }
+}
+
+fn sol(lamports: u64) -> String {
+    format!("{:.9} SOL", lamports as f64 / 1e9)
+}
+
+fn shortfall(text: String) -> Option<Note> {
+    Some(Note::new(DiagnosticId::Log(LogId::LamportShortfall), Tier::Help, text))
+}
+
+/// What the fee payer held against the fee.
+fn fee(tx: &Tx) -> Option<Note> {
+    let payer = tx.accounts.first()?.key.clone();
+    let held = solana::account_states(&tx.cluster, &[payer])
+        .into_values()
+        .next()?
+        .lamports;
+    let holds = format!("the fee payer holds {}", sol(held));
+    // A payer that holds the fee we worked out was charged for something else.
+    shortfall(match tx.fee_due.filter(|fee| *fee > held) {
+        Some(fee) => format!("{holds} but the fee is {}, short by {}", sol(fee), sol(fee - held)),
+        None => format!("{holds}, which does not cover the fee"),
+    })
+}
+
+/// What the account left below its rent minimum held, and what it has to keep.
+fn rent(tx: &Tx, index: usize) -> Option<Note> {
+    let payer = &tx.accounts.first()?.key;
+    let key = &tx.accounts.get(index)?.key;
+    let states = solana::account_states(&tx.cluster, &[payer.clone(), key.clone()]);
+    // The payer exists. Without it nothing was read, so a gap means nothing.
+    states.get(payer)?;
+    let (held, size) = states
+        .get(key)
+        .map_or((0, 0), |state| (state.lamports, state.data.len()));
+    // Test runs have no RPC to ask once they are over.
+    let offline = || (tx.cluster == crate::suite::CLUSTER).then_some((128 + size as u64) * 6960);
+    let minimum = solana::rent_exempt_minimum(&tx.cluster, size).or_else(offline)?;
+    let who = match index {
+        0 => "the fee payer".to_string(),
+        _ => format!("account #{index} ({})", short(key)),
+    };
+    shortfall(format!(
+        "{who} held {} before, and must end with at least {}, the minimum for {size} bytes, or with nothing",
+        sol(held),
+        sol(minimum)
+    ))
 }
 
 /// The failing instruction's `u64` arguments against its token accounts.

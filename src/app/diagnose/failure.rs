@@ -167,13 +167,17 @@ fn named(name: &str) -> Code {
     }
 }
 
+const RENT: &str = "InsufficientFundsForRent";
+
 fn classify(err: &Value) -> Option<(Option<usize>, Code)> {
     if let Some(name) = err.as_str() {
         return Some((None, named(name)));
     }
     let (key, value) = err.as_object()?.iter().next()?;
     if key != "InstructionError" {
-        return Some((None, Code::Named(key.clone())));
+        let account = value["account_index"].as_u64().filter(|_| key == RENT);
+        let code = account.map_or_else(|| Code::Named(key.clone()), |index| Code::Rent(index as usize));
+        return Some((None, code));
     }
     let parts = value.as_array()?;
     let index = parts.first().and_then(Value::as_u64).map(|i| i as usize);
@@ -240,6 +244,7 @@ fn describe(code: &Code, program: &str) -> (DiagnosticId, String, String, Option
                 None => unknown(id, name.clone(), ""),
             }
         }
+        Code::Rent(_) => describe(&Code::Named(RENT.to_string()), program),
         Code::Other(detail) => unknown(DiagnosticId::Other, detail.clone(), ""),
     }
 }

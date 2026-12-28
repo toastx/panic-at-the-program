@@ -182,6 +182,8 @@ pub fn finalize(notes: &mut Vec<Note>) {
 pub enum Code {
     Custom(u32),
     Named(String),
+    /// `InsufficientFundsForRent`, with the account's index in the transaction.
+    Rent(usize),
     Other(String),
 }
 

@@ -227,7 +227,6 @@ fn overview(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
 
-    let path = tx.failure_path();
     let mut movers: Vec<&crate::app::solana::BalanceChange> =
         tx.balances.iter().filter(|b| b.before != b.after).collect();
     movers.sort_by(|a, b| (b.after - b.before).abs().total_cmp(&(a.after - a.before).abs()));
@@ -235,7 +234,6 @@ fn overview(f: &mut Frame, area: Rect, app: &mut App) {
     let diag = tx
         .failure
         .as_ref()
-        .filter(|_| !path.is_empty())
         .map(|failure| diagnostic_panel(tx, failure, area.width.saturating_sub(4)));
     let movers_height = if movers.is_empty() { 0 } else { movers.len() as u16 + 3 };
     // ponytail: a diagnosis taller than the screen is clipped here rather than
