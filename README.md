@@ -44,7 +44,9 @@ panic test --verbose           # same, streaming the suite's output; Enter opens
 
 `panic test` finds the suite (`Anchor.toml` → `anchor test`, otherwise `cargo test`), runs it, and opens the TUI on its latest failed transaction, or the latest one when everything passed. When a test fails though every transaction passed, its output stays on screen until you press Enter. While it runs, a progress screen shows each step, live pass/fail counts and the latest output line; `q` aborts. With `--verbose` it shows the full suite output (scroll with ↑↓/PgUp/PgDn, `G` to follow) and waits for Enter before opening the failure. If there is nothing to diagnose, the output and the reason stay on screen and are printed when you quit.
 
-For Anchor it starts `solana-test-validator` itself and runs `anchor test --skip-local-validator`, so the failed transaction is still on the validator afterwards and opens with its accounts, balances and state diff. The validator is killed when you quit. An already-running localnet is reused instead of starting a second one.
+For Anchor it runs `anchor build`, starts `solana-test-validator` with the built programs already loaded, and runs `anchor test --skip-build --skip-deploy --skip-local-validator`. Nothing is deployed, which saves several seconds a run. If `Anchor.toml` has a `pre-deploy` or `post-deploy` hook, the programs are deployed as usual so that the hook runs.
+
+The failed transaction is still on the validator afterwards and opens with its accounts, balances and state diff. The validator is killed when you quit. An already-running localnet is reused instead of starting a second one, and `anchor test` builds and deploys to it.
 
 For `cargo test` suites (litesvm, `solana-program-test`, mollusk) there is no validator: the transaction is rebuilt from the program logs in the test output, under a `tests` cluster. Execution tree, logs and diagnosis work; accounts and balances are empty.
 

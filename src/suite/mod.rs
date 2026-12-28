@@ -1,6 +1,6 @@
 pub(crate) mod tap;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 
@@ -92,7 +92,10 @@ static SUITE: Mutex<Option<Child>> = Mutex::new(None);
 /// also goes to `on_line` as it arrives, interleaved in the order it was read.
 /// Also whether the suite passed.
 pub fn run(root: &Path, command: &[String], on_line: &(dyn Fn(&str) + Sync)) -> std::io::Result<(String, bool)> {
-    let mut child = Command::new(&command[0])
+    let mut suite = Command::new(&command[0]);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut suite, 0);
+    let mut child = suite
         .args(&command[1..])
         .current_dir(root)
         // litesvm / solana-program-test only emit program logs at this level.
@@ -130,8 +133,14 @@ pub fn run(root: &Path, command: &[String], on_line: &(dyn Fn(&str) + Sync)) -> 
     Ok((format!("{out}{err}"), passed))
 }
 
-/// Kills the suite if it is still running.
+/// Kills the suite if it is still running, and all it started: killing `anchor`
+/// alone leaves cargo building.
 pub fn abort() {
+    #[cfg(unix)]
+    if let Some(child) = &*SUITE.lock().expect("suite lock") {
+        let group = format!("-{}", child.id());
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+    }
     kill(&SUITE);
 }
 
@@ -149,15 +158,45 @@ fn kill(slot: &Mutex<Option<Child>>) {
     }
 }
 
+/// A built program, as `target/deploy` holds it.
+#[derive(PartialEq, Debug)]
+pub struct Program {
+    keypair: PathBuf,
+    binary: PathBuf,
+}
+
+/// The programs a new validator can start with, so nothing has to be deployed.
+/// None when Anchor.toml has a deploy hook, which only a deploy runs.
+pub fn programs(root: &Path) -> Vec<Program> {
+    let config = std::fs::read_to_string(root.join("Anchor.toml")).unwrap_or_default();
+    let hooks = crate::workspace::parse(&config).remove("hooks").unwrap_or_default();
+    if hooks.keys().any(|hook| hook.ends_with("deploy")) {
+        return Vec::new();
+    }
+    let program = |file: std::fs::DirEntry| {
+        let binary = file.path();
+        let name = binary.file_name()?.to_str()?.strip_suffix(".so")?;
+        let keypair = binary.with_file_name(format!("{name}-keypair.json"));
+        keypair.is_file().then_some(Program { keypair, binary })
+    };
+    let files = std::fs::read_dir(root.join("target/deploy"));
+    files.into_iter().flatten().flatten().filter_map(program).collect()
+}
+
 impl Validator {
-    pub fn start(root: &Path) -> std::io::Result<Option<Self>> {
-        let wallet = wallet(root);
-        if crate::app::solana::healthy("localnet") {
-            if let Some(wallet) = &wallet {
-                crate::app::solana::airdrop("localnet", wallet, TOP_UP);
-            }
-            return Ok(Some(Validator(Arc::default())));
+    /// The one already serving localnet, if any.
+    pub fn running(root: &Path) -> Option<Self> {
+        if !crate::app::solana::healthy("localnet") {
+            return None;
         }
+        if let Some(wallet) = wallet(root) {
+            crate::app::solana::airdrop("localnet", &wallet, TOP_UP);
+        }
+        Some(Validator(Arc::default()))
+    }
+
+    pub fn start(root: &Path, programs: &[Program]) -> std::io::Result<Self> {
+        let wallet = wallet(root);
         let mut command = Command::new("solana-test-validator");
         command
             .args(["--reset", "--quiet", "--ledger"])
@@ -165,16 +204,15 @@ impl Validator {
         if let Some(wallet) = &wallet {
             command.args(["--mint", wallet]);
         }
-        let child = command.current_dir(root).stdout(std::process::Stdio::null()).spawn();
-        let child = match child {
-            Ok(child) => child,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
+        for Program { keypair, binary } in programs {
+            command.arg("--upgradeable-program").args([keypair, binary]);
+            command.arg(wallet.as_deref().unwrap_or("none"));
+        }
+        let child = command.current_dir(root).stdout(std::process::Stdio::null()).spawn()?;
         let validator = Validator(Arc::new(Mutex::new(Some(child))));
         for _ in 0..100 {
             if crate::app::solana::healthy("localnet") {
-                return Ok(Some(validator));
+                return Ok(validator);
             }
             let exited = validator
                 .0
@@ -189,11 +227,6 @@ impl Validator {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
         Err(std::io::Error::other("solana-test-validator never became healthy"))
-    }
-
-    /// True when it is someone else's validator, already up before we looked.
-    pub fn reused(&self) -> bool {
-        self.0.lock().expect("validator lock").is_none()
     }
 
     /// Kills it `secs` from now, in the background.
@@ -830,6 +863,25 @@ Error: AnchorError caused by account: vault. Error Code: ConstraintSeeds. Error 
         let tests = super::recorded(sent, "suite-order");
         let names: Vec<&str> = tests.iter().map(|test| test.name.as_str()).collect();
         assert_eq!(names, ["First", "Second"], "the latest failure is the last one");
+    }
+
+    #[test]
+    fn a_new_validator_starts_with_the_programs_that_were_built() {
+        let root = std::env::temp_dir().join(format!("panic-programs-{}", std::process::id()));
+        let deploy = root.join("target/deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        for file in ["built.so", "built-keypair.json", "no_key.so", "no_binary-keypair.json"] {
+            std::fs::write(deploy.join(file), "").unwrap();
+        }
+        let built = super::Program {
+            keypair: deploy.join("built-keypair.json"),
+            binary: deploy.join("built.so"),
+        };
+        assert_eq!(super::programs(&root), [built]);
+
+        std::fs::write(root.join("Anchor.toml"), "[hooks]\npost-deploy = \"./init.sh\"").unwrap();
+        assert_eq!(super::programs(&root), [], "a deploy hook needs its deploy");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

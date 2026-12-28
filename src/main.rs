@@ -271,24 +271,36 @@ fn run_suite(
     send: &(dyn Fn(Progress) + Sync),
 ) -> Outcome {
     let note = |text: String| send(Progress::Note(text));
-    let mut have_validator = false;
-    if framework == suite::Framework::Anchor {
-        send(Progress::Step("starting solana-test-validator".to_string()));
-        match suite::Validator::start(root) {
-            Ok(Some(validator)) => {
-                note(match validator.reused() {
-                    true => "reusing the validator already serving localnet".to_string(),
-                    false => "validator up on localnet".to_string(),
-                });
-                send(Progress::Validator(validator));
-                have_validator = true;
-            }
-            Ok(None) => {
+    let log = |line: &str| send(Progress::Log(line.to_string()));
+    let have_validator = framework == suite::Framework::Anchor;
+    if have_validator {
+        if let Some(validator) = suite::Validator::running(root) {
+            send(Progress::Step("starting solana-test-validator".to_string()));
+            note("reusing the validator already serving localnet".to_string());
+            send(Progress::Validator(validator));
+        } else {
+            if !suite::available("solana-test-validator") {
                 return Outcome::Error(
                     "solana-test-validator not on PATH — install it to keep failed transactions fetchable".to_string(),
                 );
             }
-            Err(err) => return Outcome::Error(err.to_string()),
+            let build = ["anchor", "build"].map(str::to_string);
+            send(Progress::Step(format!("{framework}: {}", build.join(" "))));
+            match suite::run(root, &build, &log) {
+                Ok((_, true)) => command.push("--skip-build".to_string()),
+                Ok((output, false)) => return nothing(&output),
+                Err(err) => return Outcome::Error(format!("could not run `anchor build`: {err}")),
+            }
+            send(Progress::Step("starting solana-test-validator".to_string()));
+            let programs = suite::programs(root);
+            if !programs.is_empty() {
+                command.push("--skip-deploy".to_string());
+            }
+            match suite::Validator::start(root, &programs) {
+                Ok(validator) => send(Progress::Validator(validator)),
+                Err(err) => return Outcome::Error(err.to_string()),
+            }
+            note("validator up on localnet".to_string());
         }
     }
 
@@ -311,7 +323,7 @@ fn run_suite(
 
     send(Progress::Step(format!("{framework}: {}", command.join(" "))));
     note(format!("in {}", root.display()));
-    let (output, passed) = match suite::run(root, &command, &|line| send(Progress::Log(line.to_string()))) {
+    let (output, passed) = match suite::run(root, &command, &log) {
         Ok(output) => output,
         Err(err) => return Outcome::Error(format!("could not run `{}`: {err}", command[0])),
     };
@@ -355,9 +367,13 @@ fn run_suite(
             Err(err) => Outcome::Error(format!("could not store the run: {err}")),
         };
     }
-    // A build that fails never reaches the tests, so there is nothing to
-    // diagnose for a reason the generic message would hide.
-    Outcome::Nothing(match suite::setup_error(&output) {
+    nothing(&output)
+}
+
+/// A build that fails never reaches the tests, so there is nothing to
+/// diagnose for a reason the generic message would hide.
+fn nothing(output: &str) -> Outcome {
+    Outcome::Nothing(match suite::setup_error(output) {
         Some(setup) => {
             let mut text = vec![match setup.stage {
                 suite::Stage::Compile => {
